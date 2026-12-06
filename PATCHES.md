@@ -1,8 +1,8 @@
 # Changes from upstream
 
 This is the Asciiverse packaging of [Terminal Space Program](https://github.com/jasonfen/terminal-space-program)
-by jasonfen (MIT), built from upstream's tag `v0.64.8` (`aa3b608`, 2 November
-2026). Upstream is the `upstream` remote; the `asciiverse` branch carries the
+by jasonfen (MIT), built from upstream's tag `v0.72.0` (`c9904a7`, 2 December
+2026), merged on 6 December 2026. Upstream is the `upstream` remote; the `asciiverse` branch carries the
 changes below. The game itself is unchanged.
 
 ## Packaging
@@ -13,7 +13,7 @@ changes below. The game itself is unchanged.
   builds av archives for Linux (static), macOS (x86-64 and ARM64) and Windows
   (x86-64; upstream builds no Windows ARM64 either), plus SHA256SUMS, and
   .deb, .rpm, .apk and Arch packages. The binary reports upstream's version
-  (`0.64.8`), as upstream's own builds do, so the multiplayer server's
+  (`0.72.0`), as upstream's own builds do, so the multiplayer server's
   release readout compares like with like.
 - `asciiverse/nfpm.yaml`: the system packages.
 - `asciiverse/record-preview.py`: records the catalog preview at 140x40 (the
