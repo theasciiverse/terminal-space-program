@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -243,5 +244,115 @@ func TestHostModelReports(t *testing.T) {
 	// The wrapper is transparent: the frame is still the game.
 	if out := stripANSI(m.View()); !strings.Contains(out, "warp 1x") {
 		t.Errorf("wrapped host model broke rendering:\n%s", firstLines(out, 3))
+	}
+}
+
+// ADR 0066 decision 14, the far end: an accepted report reaches reports/,
+// a restart on the same directory seeds the store from it (owner offline),
+// and the host's own report is not resurrected.
+func TestReportsSurviveARestart(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	srv, err := New(Config{Addr: "127.0.0.1:0", HostKeyPath: filepath.Join(t.TempDir(), "hostkey"), SessionDir: dir})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer srv.ln.Close()
+	stop := make(chan struct{})
+	defer close(stop)
+	go srv.persistReports(stop)
+	time.Sleep(50 * time.Millisecond) // let the subscriber attach
+	at := time.Date(2040, 1, 1, 0, 0, 0, 0, time.UTC)
+	srv.relay.Report(relay.CraftReport{Owner: "SHA256:alice", SubspaceTime: at, Crafts: []relay.CraftState{{ID: 1}}})
+	srv.relay.Report(relay.CraftReport{Owner: sessiondir.HostFingerprint, SubspaceTime: at})
+	deadline := time.Now().Add(2 * time.Second)
+	for len(srv.store.ReadReports()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	again, err := New(Config{Addr: "127.0.0.1:0", HostKeyPath: filepath.Join(t.TempDir(), "hostkey"), SessionDir: dir})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer again.ln.Close()
+	got := again.relay.Snapshot("")
+	if len(got) != 1 || got[0].Owner != "SHA256:alice" || len(got[0].Crafts) != 1 {
+		t.Errorf("seeded reports = %+v, want alice's one-craft report only", got)
+	}
+	if again.presence.isOnline("SHA256:alice") {
+		t.Error("seeded owner reads online")
+	}
+}
+
+// The host's own report is never written to reports/: its world is fresh
+// every start, so a file would only be a write racing shutdown (a CI flake
+// on TestStartHostingViaMessage removed its temp dir under the writer).
+func TestHostReportIsNotPersisted(t *testing.T) {
+	srv := newOfflineServer(t)
+	srv.relay.Report(relay.CraftReport{Owner: sessiondir.HostFingerprint, SubspaceTime: time.Date(2040, 1, 1, 0, 0, 0, 0, time.UTC)})
+	srv.writeReport(relay.CraftReport{Owner: sessiondir.HostFingerprint})
+	if n := len(srv.store.ReadReports()); n != 0 {
+		t.Errorf("%d report files for the host, want 0", n)
+	}
+}
+
+// Serve returns only after the report writer has stopped: a write still in
+// flight when the listener closed landed in reports/ after Serve returned,
+// and the test's temp-dir cleanup failed under it (nixpkgs build, 2026-12-02,
+// TestReconnectDisplacesItsOwnReprievedSession).
+func TestServeWaitsForTheReportWriter(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	srv, err := New(Config{Addr: "127.0.0.1:0", HostKeyPath: filepath.Join(t.TempDir(), "hostkey"), SessionDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve() }()
+	at := time.Date(2040, 1, 1, 0, 0, 0, 0, time.UTC)
+	report := func(at time.Time) {
+		srv.relay.Report(relay.CraftReport{Owner: "SHA256:alice", SubspaceTime: at, Crafts: []relay.CraftState{{ID: 1}}})
+	}
+	// Resend until one lands: a report sent before the writer subscribes is lost.
+	for deadline := time.Now().Add(2 * time.Second); len(srv.store.ReadReports()) == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("setup: the first report was never written")
+		}
+		report(at)
+	}
+	srv.reportMu.Lock() // the next write blocks here, in flight
+	report(at.Add(time.Hour))
+	time.Sleep(50 * time.Millisecond) // let the writer take it
+	_ = srv.Shutdown(context.Background())
+	select {
+	case <-done:
+		srv.reportMu.Unlock()
+		t.Fatal("Serve returned with a report write still in flight")
+	case <-time.After(300 * time.Millisecond):
+	}
+	srv.reportMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve never returned after the write finished")
+	}
+	if got := srv.store.ReadReports(); len(got) != 1 || !strings.Contains(string(got[0]), "2040-01-01T01:00:00Z") {
+		t.Errorf("reports/ after Serve returned = %s, want the in-flight write's report", got)
+	}
+}
+
+// A write queued before a purge must not recreate the purged owner's file
+// (kick and delete vessels promises they stay gone across a restart).
+func TestQueuedReportWriteDoesNotSurviveAPurge(t *testing.T) {
+	srv := newOfflineServer(t)
+	ch, cancel := srv.relay.Subscribe()
+	defer cancel()
+	r := relay.CraftReport{Owner: "SHA256:gone", SubspaceTime: time.Date(2040, 1, 1, 0, 0, 0, 0, time.UTC)}
+	srv.relay.Report(r) // queued on the subscriber, not yet written
+	srv.forgetReport("SHA256:gone")
+	if _, err := srv.store.PurgePlayer("SHA256:gone"); err != nil {
+		t.Fatalf("PurgePlayer: %v", err)
+	}
+	srv.writeReport(<-ch) // the drain
+	if n := len(srv.store.ReadReports()); n != 0 {
+		t.Errorf("%d report files after purge, want 0", n)
 	}
 }

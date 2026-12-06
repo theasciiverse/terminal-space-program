@@ -51,6 +51,12 @@ type SpawnCraft struct {
 	altLeftBox   bool
 	altNote      string // sim.ClampToOrbitBand's note, verbatim (raised/lowered/no-orbit)
 	altBandEmpty bool   // true when the current parent has NO legal orbit altitude (Phobos/Deimos)
+	// preset (ADR 0065): the authored ellipse stop past the ceiling. While
+	// set, altM holds its apolune altitude (so the band sampler reads a
+	// number) and INCLINATION/DIRECTION are set by the ellipse. setAltitude
+	// clears it, so a typed number, a ceiling step back, or a parent change
+	// all leave it.
+	preset *sim.OrbitPreset
 
 	// INCLINATION (#566): degrees off the parent's equator, 0..180 (above
 	// 90 is retrograde), default the seed's so a default partner shares
@@ -127,6 +133,17 @@ type SpawnCraft struct {
 	// render frame.
 	bandCoverage func(bodyID string, altM, antennaRangeM float64) (float64, bool)
 	bandCache    map[bandCacheKey]float64
+
+	// The `recover:` row (ADR 0069 decision 12, spawn_recover.go). recoverSet holds
+	// the player's choices by stage index (absent = the default); recCur is the
+	// focused stage group; recEditing / recInput / recLeftBox are the ship-distance
+	// box, as ALTITUDE's.
+	recoverLZ  func(parentID string, latDeg, lonDeg float64, need int) (string, bool)
+	recoverSet map[int]spacecraft.RecoverPick
+	recCur     int
+	recEditing bool
+	recInput   string
+	recLeftBox bool
 }
 
 type bandCacheKey struct {
@@ -192,6 +209,7 @@ func (s *SpawnCraft) Reset(systemBodies []bodies.CelestialBody, defaultParentID 
 		s.designStages[i] = l.Stages
 	}
 	s.groupsValid = false // invalidate the grouping memo for the new system/scale
+	s.recoverSet, s.recCur, s.recEditing, s.recInput, s.recLeftBox = nil, 0, false, "", false
 	s.systemScale = systemScale
 	s.showAll = false
 	s.posMode = posOrbit
@@ -465,6 +483,15 @@ func (s *SpawnCraft) SelectedAltitudeM() float64 {
 	return s.altM
 }
 
+// SelectedPreset is the frozen-ellipse stop when ALTITUDE sits on it in
+// orbit mode, else nil (ADR 0065).
+func (s *SpawnCraft) SelectedPreset() *sim.OrbitPreset {
+	if s.posMode != posOrbit {
+		return nil
+	}
+	return s.preset
+}
+
 // SelectedRetrograde reports whether the player picked retrograde.
 func (s *SpawnCraft) SelectedRetrograde() bool { return s.retrograde }
 
@@ -512,7 +539,11 @@ func (s *SpawnCraft) fieldOrder() []int {
 	if s.posMode == posOrbit {
 		order = append(order, inclFieldIdx) // #566: the row under POSITION
 	}
-	return append(order, 2, 3, 4)
+	order = append(order, 2, 3, 4)
+	if s.recoverOffered() {
+		order = append(order, recoverFieldIdx) // ADR 0069: the row under DIRECTION on the pad
+	}
+	return order
 }
 
 // SelectedInclinationDeg is the typed orbit inclination (degrees, parent
@@ -526,7 +557,7 @@ func (s *SpawnCraft) SelectedInclinationDeg() float64 { return s.inclDeg }
 // way they already are for the boss shell and the Saves browser's
 // name-entry field. Named/shaped to match SavesScreen.CapturingText and
 // SessionScreen.CapturingText.
-func (s *SpawnCraft) CapturingText() bool { return s.altEditing || s.inclEditing }
+func (s *SpawnCraft) CapturingText() bool { return s.altEditing || s.inclEditing || s.recEditing }
 
 // HandleKey maps a raw key string to a SpawnAction. Tab cycles
 // fields; ←/→ edit the focused field; Enter commits; Esc cancels.
@@ -542,6 +573,9 @@ func (s *SpawnCraft) HandleKey(key string) SpawnAction {
 	}
 	if s.inclEditing {
 		return s.handleInclInputKey(key)
+	}
+	if s.recEditing {
+		return s.handleRecoverInputKey(key)
 	}
 	// Navigation follows fieldOrder (visual order). Locate the current
 	// field in it; if the focus is no longer reachable — e.g. the player
@@ -566,6 +600,7 @@ func (s *SpawnCraft) HandleKey(key string) SpawnAction {
 	if key != "enter" {
 		s.altLeftBox = false
 		s.inclLeftBox = false
+		s.recLeftBox = false
 	}
 	switch key {
 	case "esc":
@@ -592,12 +627,22 @@ func (s *SpawnCraft) HandleKey(key string) SpawnAction {
 			return SpawnActionNone
 		}
 		// #566: same gesture on INCLINATION.
-		if s.fieldIdx == inclFieldIdx && s.posMode == posOrbit && !s.inclLeftBox {
+		if s.fieldIdx == inclFieldIdx && s.posMode == posOrbit && !s.inclLeftBox && s.preset == nil {
 			s.inclEditing = true
 			s.inclInput = ""
 			return SpawnActionNone
 		}
+		// ADR 0069 decision 13: on a `ship` choice Enter opens the distance box,
+		// as ALTITUDE's; stepped back out, the next Enter launches.
+		if s.fieldIdx == recoverFieldIdx && s.recoverOffered() && !s.recLeftBox && s.recoverPick(min(s.recCur, len(s.recoverGroups())-1)).Mode == spacecraft.RecoverShip {
+			s.recEditing, s.recInput = true, ""
+			return SpawnActionNone
+		}
 		return SpawnActionConfirm
+	case " ", "space":
+		if s.fieldIdx == recoverFieldIdx && s.recoverOffered() {
+			s.recCur = (s.recCur + 1) % len(s.recoverGroups())
+		}
 	case "tab", "down":
 		s.fieldIdx = order[(cur+1)%len(order)]
 	case "shift+tab", "up":
@@ -707,6 +752,7 @@ func (s *SpawnCraft) cycleField(step int) {
 	case 0:
 		// +1 row for "Custom…", + the saved designs (v0.24). v0.10.1+.
 		s.loadoutIdx = wrapIdx(s.loadoutIdx+step, s.loadoutChoiceCount())
+		s.recoverSet, s.recCur = nil, 0 // the stages changed: the choices go with them
 	case stackFieldIdx:
 		// STACK field: ←/→ moves the catalog part-picker cursor.
 		s.partIdx = wrapIdx(s.partIdx+step, len(spacecraft.StageCatalogOrder))
@@ -736,9 +782,15 @@ func (s *SpawnCraft) cycleField(step int) {
 			s.stepAltitude(step)
 		}
 	case 4:
-		s.retrograde = !s.retrograde
+		if s.preset == nil {
+			s.retrograde = !s.retrograde
+		}
 	case inclFieldIdx:
-		s.setInclination(s.inclDeg + float64(step)*inclStepDeg)
+		if s.preset == nil {
+			s.setInclination(s.inclDeg + float64(step)*inclStepDeg)
+		}
+	case recoverFieldIdx:
+		s.stepRecover(step)
 	}
 	// ADR 0031 / S9: a launchpad selection the new craft/parent can't support
 	// (after cycling CRAFT TYPE or PARENT) snaps back to orbit, so the form
@@ -777,6 +829,7 @@ func (s *SpawnCraft) currentSystem() bodies.System {
 // nil current parent (bare test fixtures with no body list) is a
 // pass-through: no clamp is possible without body data.
 func (s *SpawnCraft) setAltitude(altM float64) {
+	s.preset = nil
 	body := s.currentParent()
 	if body == nil {
 		s.altM = altM
@@ -852,11 +905,18 @@ func (s *SpawnCraft) inclinationLines() []string {
 		line = s.theme.Warning.Render(fmt.Sprintf("incl: [%s_]°", s.inclInput))
 	default:
 		line = "incl: " + s.fieldValue(inclFieldIdx, inclLabel(s.inclDeg))
+		if s.preset != nil {
+			// No "incl: " prefix: it would not fit the 38-cell POSITION box (ADR 0065 guard 6 text).
+			line = s.theme.Dim.Render(strconv.FormatFloat(s.preset.InclDeg, 'f', 1, 64) + "°  set by the " + s.preset.Label)
+		}
 		if s.fieldIdx == inclFieldIdx && s.inclLeftBox {
 			line += "  " + s.theme.Footer.Render("Enter now launches")
 		}
 	}
 	out := []string{"  " + line}
+	if s.preset != nil {
+		return out
+	}
 	if s.inclNote != "" && !s.inclEditing {
 		out = append(out, "    "+s.theme.Warning.Render("↳ "+s.inclNote))
 	}
@@ -909,13 +969,33 @@ func (s *SpawnCraft) stepAltitude(dir int) {
 	if len(stops) == 0 {
 		return
 	}
+	if s.preset != nil && dir > 0 {
+		return // the last stop: hold
+	}
+	if s.preset != nil {
+		s.setAltitude(stops[len(stops)-1]) // back to the ceiling
+		return
+	}
 	idx := 0
 	if dir > 0 {
 		idx = len(stops) - 1 // already at/above the top stop: hold
+		beyond := false
 		for i, v := range stops {
 			if v > s.altM+altitudeEpsilonM {
 				idx = i
+				beyond = true
 				break
+			}
+		}
+		if !beyond {
+			// ADR 0065: one more step past the ceiling is the body's frozen
+			// ellipse, when it has one.
+			if ps := sim.OrbitPresetsFor(s.currentSystem(), *body); len(ps) > 0 {
+				if s.preset == nil {
+					s.setAltitude(ps[0].ApoAltM(*body))
+					s.preset = &ps[0]
+				}
+				return
 			}
 		}
 	} else {
@@ -1124,7 +1204,7 @@ func padLeftCells(s string, w int) string {
 
 // layoutCatalog lays every row out as a table: name, crew, then dry mass,
 // fuel mass and engine each in a column that starts at one cell for every
-// row (thrust right-aligned so the "kN @" lines up), then the Dim tail
+// row (thrust right-aligned so the " @" lines up), then the Dim tail
 // (#595). level compacts as before (M3 / review #555): 0 is full, 1 drops
 // the role from the tail (the group header above the rows already names
 // it), 2 also drops the "Isp " word. The engine figure is never dropped.
@@ -1147,7 +1227,7 @@ func layoutCatalog(rows []catalogRow, level int) []catalogGridRow {
 			c.fuel = readout.Mass(fuel)
 		}
 		if lit := spacecraft.LitSetStage(r.stages); lit.Thrust > 0 {
-			c.thrust = fmt.Sprintf("%.0f", lit.Thrust/1000)
+			c.thrust = readout.ThrustCell(lit.Thrust)
 			c.isp = fmt.Sprintf("%.0f", lit.Isp)
 		} else {
 			c.rcs = true
@@ -1171,7 +1251,7 @@ func layoutCatalog(rows []catalogRow, level int) []catalogGridRow {
 	if level >= 2 {
 		ispWord = ""
 	}
-	engW := wThr + len("kN @ ") + len(ispWord) + wIsp + 1 // + "s"; Isp is left-aligned
+	engW := wThr + len(" @ ") + len(ispWord) + wIsp + 1 // + "s"; Isp is left-aligned
 	if engW < len("RCS-only") {
 		engW = len("RCS-only")
 	}
@@ -1186,7 +1266,7 @@ func layoutCatalog(rows []catalogRow, level int) []catalogGridRow {
 		}
 		eng := "RCS-only"
 		if !c.rcs {
-			eng = padLeftCells(c.thrust, wThr) + "kN @ " + ispWord + c.isp + "s"
+			eng = padLeftCells(c.thrust, wThr) + " @ " + ispWord + c.isp + "s"
 		}
 		head := padCells(r.name, wName) + "  " + padCells(r.crew, wCrew) + "  " +
 			padCells("dry "+c.dry, wDryCell) + "  " + padCells(fuel, wFuelCell) + "  " + padCells(eng, engW)
@@ -1245,6 +1325,8 @@ const spawnLegend = "[tab] field · [←/→] cycle · [f] system filter · [ent
 // follows what Enter and Esc do right now.
 const (
 	spawnLegendNumberField = "[tab] field · [←/→] step · [enter] type a number · [f] system filter · [esc] cancel"
+	spawnLegendRecover     = "[tab] field · [←/→] LZ · ship · none · [space] next stage · [f] system filter · [enter] spawn · [esc] cancel"
+	spawnLegendRecoverShip = "[tab] field · [←/→] LZ · ship · none · [space] next stage · [enter] type km · [esc] cancel"
 	spawnLegendNumberBox   = "[0-9] type · [backspace] erase · [enter] keep this number · [esc] put the old one back"
 )
 
@@ -1253,8 +1335,12 @@ const (
 // INCLINATION with Enter about to open a box; otherwise Enter spawns.
 func (s *SpawnCraft) legend() string {
 	switch {
-	case s.altEditing || s.inclEditing:
+	case s.altEditing || s.inclEditing || s.recEditing:
 		return spawnLegendNumberBox
+	case s.fieldIdx == recoverFieldIdx && s.recoverOffered() && !s.recLeftBox && s.recoverPick(min(s.recCur, len(s.recoverGroups())-1)).Mode == spacecraft.RecoverShip:
+		return spawnLegendRecoverShip
+	case s.fieldIdx == recoverFieldIdx:
+		return spawnLegendRecover
 	case s.posMode == posOrbit && !s.altBandEmpty &&
 		((s.fieldIdx == 3 && !s.altLeftBox) || (s.fieldIdx == inclFieldIdx && !s.inclLeftBox)):
 		return spawnLegendNumberField
@@ -1383,7 +1469,7 @@ func (s *SpawnCraft) stackLines() []string {
 			default:
 				tag = "mid"
 			}
-			eng := fmt.Sprintf("%.0fkN @ %.0fs", st.Thrust/1000, st.Isp)
+			eng := fmt.Sprintf("%s @ %.0fs", readout.ThrustCell(st.Thrust), st.Isp)
 			if st.Thrust == 0 {
 				eng = "RCS-only"
 			}
@@ -1403,7 +1489,7 @@ func (s *SpawnCraft) stackLines() []string {
 		name := m.Name
 		eng := "RCS-only"
 		if lit := spacecraft.LitSetStage(stages); lit.Thrust > 0 {
-			eng = fmt.Sprintf("%.0fkN @ %.0fs", lit.Thrust/1000, lit.Isp)
+			eng = fmt.Sprintf("%s @ %.0fs", readout.ThrustCell(lit.Thrust), lit.Isp)
 		}
 		if len(stages) > 1 {
 			name = fmt.Sprintf("%s (%d-stage)", m.Name, len(stages))
@@ -1527,7 +1613,14 @@ func (s *SpawnCraft) positionBoxes(rw int) []string {
 	if s.retrograde {
 		dirLabel = "retrograde"
 	}
-	box(4, "DIRECTION", []string{"  " + s.fieldValueDimmed(4, dirLabel, dimDir)})
+	dirLine := s.fieldValueDimmed(4, dirLabel, dimDir)
+	if s.preset != nil && !dimDir {
+		dirLine = s.theme.Dim.Render("prograde  set by the " + s.preset.Label)
+	}
+	box(4, "DIRECTION", []string{"  " + dirLine})
+	if s.recoverOffered() {
+		box(recoverFieldIdx, "RECOVER", s.recoverLines())
+	}
 	return out
 }
 
@@ -1604,6 +1697,9 @@ func (s *SpawnCraft) altitudeValueLine(dimmed bool) string {
 	if s.altBandEmpty {
 		return s.theme.Dim.Render("——  no orbit here")
 	}
+	if s.preset != nil {
+		label = s.preset.Label
+	}
 	val := s.fieldValue(3, label)
 	if s.fieldIdx == 3 && s.altLeftBox {
 		val += "  " + s.theme.Footer.Render("Enter now launches")
@@ -1649,6 +1745,14 @@ func (s *SpawnCraft) altitudeNoteLines(width int) []string {
 		return out
 	}
 	var out []string
+	if s.preset != nil {
+		if body := s.currentParent(); body != nil {
+			p := s.preset
+			out = append(out,
+				"    "+fmt.Sprintf("%s x %s km · %s° · %d h", sim.CommaKm(p.PeriAltM(*body)), sim.CommaKm(p.ApoAltM(*body)), strconv.FormatFloat(p.InclDeg, 'f', -1, 64), int(p.PeriodS(*body)/3600+0.5)),
+				"    "+s.theme.Dim.Render(p.Note))
+		}
+	}
 	if s.altNote != "" {
 		for i, ln := range wrapText("↳ "+s.altNote, width-6) {
 			if i > 0 {

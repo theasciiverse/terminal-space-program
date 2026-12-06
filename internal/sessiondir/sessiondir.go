@@ -13,6 +13,7 @@
 package sessiondir
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
@@ -61,7 +62,15 @@ import (
 // acknowledgement state (dirty marks, delivered copies, FromCompositeID,
 // Done). A v4 record carries none, and zero means both seats acknowledged,
 // which is all v4 could express; migrateMetaV4ToV5 states that explicitly.
-const MetaVersion = 5
+//
+// v6 (ADR 0066 decision 5): adds Sites, the surface-site ledger (flags and
+// wrecks of every player, so they outlive their owner's session and a
+// restart). A v5 file has none; migrateMetaV5ToV6 leaves Sites empty.
+//
+// v7 (ADR 0068 decision 13): each SiteLink gains lz_count and lz_names, the
+// base as its owner laid it out. Additive: a v6 record reads one LZ, so there
+// is no transform and no migrate function.
+const MetaVersion = 7
 
 // Roster roles. Host is the session's root operator (ADR 0034): the
 // player whose machine runs the session, with invite/removal authority
@@ -144,6 +153,12 @@ type Player struct {
 	// counterpart who kept their name get one, so both learn a
 	// previously-ambiguous pair is now distinct.
 	PendingNote string `json:"pending_note,omitempty"`
+
+	// Look is this player's F8 look (ADR 0072 decision 6): "dots",
+	// "solid-coarse" or "solid-fine". Additive like PendingNote: a row
+	// without it reads as "" (dots), and an older build's json.Unmarshal
+	// ignores the unknown key, so no MetaVersion bump.
+	Look string `json:"look,omitempty"`
 }
 
 // Invite is one outstanding (unredeemed) invite code. The handle is
@@ -245,6 +260,30 @@ type Meta struct {
 	// in a fresh or non-docking session; the serve layer syncs it from
 	// the live relay ledger on change.
 	Docks []DockLink `json:"docks,omitempty"`
+	// Sites is the surface-site ledger (v6+, ADR 0066 decision 5).
+	Sites []SiteLink `json:"sites,omitempty"`
+}
+
+// SiteLink is one planted site in the ledger: owner fingerprint + the
+// owner's own site id are the identity. BodyID is the catalog body ID (the
+// cross-player identity, the wire's and the ghosts'), not the English name a
+// World stores. Kind is sim.SiteKind.
+type SiteLink struct {
+	Owner         string   `json:"owner"`
+	OwnerHandle   string   `json:"owner_handle,omitempty"`
+	ID            uint64   `json:"id"`
+	BodyID        string   `json:"body_id"`
+	System        string   `json:"system"`
+	LatDeg        float64  `json:"lat_deg"`
+	LonDeg        float64  `json:"lon_deg"`
+	Kind          int      `json:"kind,omitempty"`
+	Name          string   `json:"name"`
+	CraftID       uint64   `json:"craft_id,omitempty"`
+	PlantedAtNano int64    `json:"planted_at_nano"`
+	UpdatedAtNano int64    `json:"updated_at_nano"`
+	LZCount       int      `json:"lz_count,omitempty"` // v7 (ADR 0068): 0 = one LZ
+	LZNames       []string `json:"lz_names,omitempty"`
+	SaveID        string   `json:"save_id,omitempty"` // #891: the owner's save this site came from; empty = pre-#891
 }
 
 // Store owns one session directory. All mutations re-read
@@ -461,6 +500,23 @@ func (s *Store) ConsumePendingNote(fingerprint string) (string, error) {
 	return "", nil
 }
 
+// SetLook records fingerprint's F8 look on their roster row (ADR 0072),
+// persisted immediately so it survives a reconnect and a host restart.
+func (s *Store) SetLook(fingerprint, look string) error {
+	defer s.lock()()
+	m, err := s.readMeta()
+	if err != nil {
+		return err
+	}
+	for i := range m.Roster {
+		if m.Roster[i].Fingerprint == fingerprint {
+			m.Roster[i].Look = look
+			return s.writeMeta(m)
+		}
+	}
+	return ErrNotEnrolled
+}
+
 func (s *Store) metaPath() string { return filepath.Join(s.dir, "session.json") }
 
 // Meta returns a fresh read of session.json.
@@ -502,8 +558,15 @@ func migrateMeta(m *Meta) {
 	if m.Version < 5 {
 		migrateMetaV4ToV5(m)
 	}
+	if m.Version < 6 {
+		migrateMetaV5ToV6(m)
+	}
 	m.Version = MetaVersion
 }
+
+// migrateMetaV5ToV6: a v5 session has no site ledger, so Sites is empty (the
+// players' flags come back from their own saves on connect, decision 5).
+func migrateMetaV5ToV6(m *Meta) { m.Sites = nil }
 
 // migrateMetaV4ToV5 reads every v4 dock as fully acknowledged: no seat dirty,
 // no copy held, not settled. A v4 file cannot carry those fields, so this only
@@ -575,6 +638,18 @@ func (s *Store) SetDocks(docks []DockLink) error {
 		return err
 	}
 	m.Docks = docks
+	return s.writeMeta(m)
+}
+
+// SetSites persists the surface-site ledger (v6). Re-reads under the lock so
+// a concurrent roster or dock write is not clobbered.
+func (s *Store) SetSites(sites []SiteLink) error {
+	defer s.lock()()
+	m, err := s.readMeta()
+	if err != nil {
+		return err
+	}
+	m.Sites = sites
 	return s.writeMeta(m)
 }
 
@@ -942,6 +1017,52 @@ func (s *Store) FindPlayer(fingerprint string) (Player, error) {
 func (s *Store) payloadPath(fingerprint string) string {
 	sum := sha256.Sum256([]byte(fingerprint))
 	return filepath.Join(s.dir, "players", hex.EncodeToString(sum[:])+".json")
+}
+
+// reportPath maps a fingerprint to its persisted craft report (ADR 0066
+// decision 14): <dir>/reports/<sha256(fp)>.json.
+func (s *Store) reportPath(fingerprint string) string {
+	sum := sha256.Sum256([]byte(fingerprint))
+	return filepath.Join(s.dir, "reports", hex.EncodeToString(sum[:])+".json")
+}
+
+// WriteReport stores one owner's last report atomically, last writer wins,
+// and skips the write when the file already holds exactly these bytes. It
+// takes no session lock: reports/ is its own directory and each owner has
+// one file. Reports whether it wrote.
+func (s *Store) WriteReport(fingerprint string, data []byte) (bool, error) {
+	path := s.reportPath(fingerprint)
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	return true, atomicfile.Write(path, data, 0o644)
+}
+
+// ReadReports returns every persisted report's bytes (unreadable files are
+// skipped; the next report rewrites them).
+func (s *Store) ReadReports() [][]byte {
+	files, _ := filepath.Glob(filepath.Join(s.dir, "reports", "*.json"))
+	var out [][]byte
+	for _, f := range files {
+		if b, err := os.ReadFile(f); err == nil {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// RemoveReport deletes one owner's persisted report (kick and delete
+// vessels).
+func (s *Store) RemoveReport(fingerprint string) {
+	_ = os.Remove(s.reportPath(fingerprint))
+}
+
+// RemoveAllReports deletes every persisted report (--reset-fleet).
+func (s *Store) RemoveAllReports() {
+	_ = os.RemoveAll(filepath.Join(s.dir, "reports"))
 }
 
 // RecordingsDir is where one player's Flight Recordings live (ADR 0062):

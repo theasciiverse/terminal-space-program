@@ -82,6 +82,10 @@ type Spacecraft struct {
 	// booster drop.
 	BoosterThrottle *float64 `json:"-"`
 
+	// CoreAutoOff: the player moved the core throttle during the Falcon Heavy
+	// auto hold (CoreAuto), which ends for the flight. Session state, never saved.
+	CoreAutoOff bool `json:"-"`
+
 	// ThrottleTarget is which throttle the throttle keys move (ADR 0058
 	// decision 3). Session state, never saved: a load starts on All.
 	ThrottleTarget ThrottleTarget `json:"-"`
@@ -154,6 +158,9 @@ type Spacecraft struct {
 	// state.
 	Nodes      []ManeuverNode
 	ActiveBurn *ActiveBurn
+	// swapped is true while onEngine has the SuperDraco figures in the lit
+	// stage (the state the old Thrust == SuperThrust comparison stood in for).
+	swapped bool
 	ManualBurn *ManualBurn
 
 	// RendezvousPlan is the last Rendezvous Burn planted from the picker,
@@ -199,6 +206,18 @@ type Spacecraft struct {
 	// falls back to the current nose and only an in-progress slew is lost;
 	// fold it into the schema-20 bump if that ever matters.
 	InertialDir orbital.Vec3
+
+	// SiteDir (ADR 0067) is the direction a BurnSite hold slews to: the
+	// landing autopilot writes it every tick. Transient: the next tick
+	// rewrites it, so it is not saved.
+	SiteDir orbital.Vec3 `json:"-"`
+
+	// Landing is the Site+ autopilot's state (ADR 0067 decision 13); nil when
+	// the vessel never engaged it.
+	Landing *LandingAutopilot
+
+	// LZClaim (ADR 0068) is the LZ this vessel is flying to. Not saved.
+	LZClaim LZClaim `json:"-"`
 
 	// AttitudeRate (ADR 0055 slice 0) is the nose's inertial angular
 	// velocity in rad/s, world axes, measured by the sim from the slew it
@@ -439,6 +458,16 @@ type Spacecraft struct {
 	// currently-active craft. Zero value (TargetNone) is the safe
 	// default for fresh / loaded crafts.
 	Target Target
+
+	// NavFrame (schema v23, ADR 0067 P22) is this craft's navball frame, the
+	// int value of sim.NavMode. Checkpointed from World.NavMode when the
+	// player switches away (and on save), restored when they switch back.
+	NavFrame int
+
+	// LeftInLaunchView (#1001) is set when the player switches away while this
+	// vessel was in the V chase-cam; switching back re-enters V. Transient:
+	// deliberately not in the save or relay wire.
+	LeftInLaunchView bool
 }
 
 // DockedComponent is a snapshot of one pre-dock craft identity
@@ -551,9 +580,30 @@ func (s *Spacecraft) EffectiveThrottle() float64 {
 		return 0
 	}
 	if t > 1 {
-		return 1
+		t = 1
+	}
+	if t > CoreAutoThrottle && s.CoreAuto() {
+		return CoreAutoThrottle
 	}
 	return t
+}
+
+// CoreAutoThrottle is the core throttle the Falcon Heavy auto hold flies at
+// (measured 50 to 70 % lets the boosters reach a window that closes).
+const CoreAutoThrottle = 0.6
+
+// CoreAuto reports the auto hold: side boosters (a liquid pair) with a recovery
+// place still burn their tank, so the core holds CoreAutoThrottle from liftoff
+// until BECO, as the real Falcon Heavy does. The player's own value is never
+// rewritten: the hold ends at BECO (the reserve held, or the pair dropped), or
+// at once when the player moves the core throttle (CoreAutoOff). Boosters set to
+// none leave the core alone.
+func (s *Spacecraft) CoreAuto() bool {
+	if s.CoreAutoOff || len(s.Stages) < 2 {
+		return false
+	}
+	b := s.Stages[0]
+	return b.LitWithAbove && b.RecoverMode != RecoverNone && b.HeldKg == 0 && b.FuelMass > 0 && s.HasLiquidBooster()
 }
 
 // TotalMass returns dry + fuel + monoprop + cargo.
@@ -595,13 +645,52 @@ func (s *Spacecraft) EffectiveBallisticCoefficient() float64 {
 	if s.ChuteState == ChuteDeployed {
 		return ChuteDeployedBC
 	}
-	if len(s.Stages) > 0 && s.Stages[0].BallisticCoefficient > 0 {
-		return s.Stages[0].BallisticCoefficient
+	return s.BareBallisticCoefficient()
+}
+
+// BareBallisticCoefficient is the drag of the hull with no canopy: what
+// EffectiveBallisticCoefficient reports for every chute state but DEPLOYED.
+func (s *Spacecraft) BareBallisticCoefficient() float64 {
+	if len(s.Stages) > 0 {
+		b := s.Stages[0]
+		m := s.TotalMass()
+		switch {
+		// ADR 0069 decision 4: a dropped stage falls engines-first by its
+		// own diameter and the mass it has left.
+		case s.Role == RoleJettisonedStage && b.DiameterM > 0 && m > 0:
+			return sizeBC(FallingStageCd, b.DiameterM, m)
+		// A launch stage's tuned figure is for the full stack; the figure
+		// grows as propellant burns off (BC = C_D*A/m). Equals the tuned
+		// figure with full tanks.
+		case b.BallisticCoefficient > 0:
+			if m > 0 {
+				return b.BallisticCoefficient * ((m + max(b.FuelCapacity-b.FuelMass, 0)) / m)
+			}
+			return b.BallisticCoefficient
+		// A capsule or lander with no figure of its own: diameter and mass.
+		case b.DiameterM > 0 && m > 0:
+			return sizeBC(CapsuleCd, b.DiameterM, m)
+		}
 	}
 	if s.BallisticCoefficient > 0 {
 		return s.BallisticCoefficient
 	}
 	return DefaultBallisticCoefficient
+}
+
+// Drag coefficients for things that fall (ADR 0069 decision 4). Capsule: the
+// Apollo CM heat-shield-forward, C_D 1.31 at 85 km / 9.6 km/s on D_b^2*pi/4
+// (Moss, Glass & Greene, AIAA 2006-3577, NASA LaRC, Table 4). Falling stage:
+// a blunt-ended cylinder end-on, 0.81 for l/d > 2 and 1.17 for a flat disk
+// (Hoerner, via aerospaceweb.org); engines-first estimates run 1.0 to 1.2.
+const (
+	CapsuleCd      = 1.3
+	FallingStageCd = 1.0
+)
+
+// sizeBC is C_D * frontal area / mass for a round hull of the given diameter.
+func sizeBC(cd, diameterM, massKg float64) float64 {
+	return cd * math.Pi * diameterM * diameterM / 4 / massKg
 }
 
 // RCSDeltaV estimates how much more Δv the current monoprop pool

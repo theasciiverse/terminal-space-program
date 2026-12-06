@@ -91,6 +91,7 @@ func engineLit(c *spacecraft.Spacecraft) bool {
 //     the two exempt boxes still respect their OWN Settings choice
 //     (blank vs. live) while surviving Declutter.
 func (v *OrbitView) navigationBoxesInOrder(w *sim.World, chips []builtChip) []builtChip {
+	v.apsisBtns = [2]struct{ colStart, colEnd int }{} // a switched-off box keeps no stale button
 	// The Proximity View (ADR 0043) is its own close-range instrument
 	// panel (buildProximityChip), not one of the two views ADR 0051's
 	// "one layout, both views" decision 3 covers (the orbit map and the
@@ -273,6 +274,8 @@ func (v *OrbitView) assembleChips(w *sim.World) []builtChip {
 	// SPREAD (ADR 0059 decision 5): a released batch's raise campaign, counted
 	// off the members' orders; gone when none has one. F2 declutter clears it.
 	add("", v.buildSpreadChip(w))
+	// COVERAGE (ADR 0065 decision 6): the lunar coverage rung's lap and next gap; below SPREAD, gone on pass, F2 clears it.
+	add("", v.buildCoverageChip(w))
 	// NO VESSEL / empty slate (#310, recovered ADR 0051 slice 3 item 3):
 	// with no active craft, every one of the eight boxes reads a bare
 	// dash row (decision 2) with no explanation. Bypasses chipEnabled
@@ -1253,8 +1256,7 @@ func (v *OrbitView) buildChuteChip(w *sim.World) []string {
 	}
 	rateLabel := readout.Speed(descentRate)
 	if vRel.Norm() >= sim.CrashVCritMps {
-		rateLabel = v.theme.Alert.Render(
-			fmt.Sprintf("%s (rel speed > %s = CRASH on contact)", readout.Speed(descentRate), readout.Speed(sim.CrashVCritMps)))
+		rateLabel += v.theme.Alert.Render(fmt.Sprintf("  (need < %.0f)", sim.CrashVCritMps))
 	}
 	lines := []string{
 		v.theme.Primary.Render("CHUTE"),
@@ -1329,16 +1331,12 @@ func craftOrbitNormalForRelativeIncl(c *spacecraft.Spacecraft) (orbital.Vec3, bo
 }
 
 // deltaInclLabel renders a Δincl value the same way at every call site
-// (review r1 F2): styled Warning past 30°, and tagged "(due east)" when
-// dueEast is true: a landed vessel target's plane is its co-rotation
-// state, which equals the due-east launch plane at every latitude
-// (decision 7), not a real orbit, so the row says so. Before this, the
-// TARGET chip's TargetCraft branch tagged it and the pad's
-// landedInclHeadingRows didn't, so a player who only ever sees the
-// compact TARGET chip at 140x40 (no Δincl at all) saw an untagged
-// figure on the pad with no way to know it assumed due east. ok is
+// (review r1 F2): styled Warning past 30°. A landed or surface target's
+// plane is the due-east launch plane from its spot (ADR 0050 decision 7);
+// the row used to tag that "(due east)", which pushed lead:/lpd: four cells
+// off their column (Jason 2026-11-07), so it reads the bare angle. ok is
 // false when the two normals don't define an angle (relativePlaneAngleDeg).
-func (v *OrbitView) deltaInclLabel(nCraft, nTarget orbital.Vec3, dueEast bool) (string, bool) {
+func (v *OrbitView) deltaInclLabel(nCraft, nTarget orbital.Vec3) (string, bool) {
 	di, ok := relativePlaneAngleDeg(nCraft, nTarget)
 	if !ok {
 		return "", false
@@ -1346,9 +1344,6 @@ func (v *OrbitView) deltaInclLabel(nCraft, nTarget orbital.Vec3, dueEast bool) (
 	label := readout.Angle(di)
 	if di > 30 {
 		label = v.theme.Warning.Render(label)
-	}
-	if dueEast {
-		label += " (due east)"
 	}
 	return label, true
 }

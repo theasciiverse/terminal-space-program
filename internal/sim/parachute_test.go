@@ -15,37 +15,45 @@ import (
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
 )
 
-// TestParachuteAutoDeploysAboveQMin — an armed chute auto-deploys the
-// first tick dynamic pressure reaches ChuteDeployQMin; below the floor
-// it stays armed.
-func TestParachuteAutoDeploysAboveQMin(t *testing.T) {
+// ADR 0069 guard 3: an armed chute does not open above ChuteOpenAltM at any
+// speed, opens at exactly ChuteOpenAltM (the equal case: "passing 1.8 km" is
+// at-or-below), and opens at once when armed lower, at terminal speed too.
+func TestParachuteOpensPassingChuteOpenAlt(t *testing.T) {
 	_, c := crashTestPrimaryFor(t)
 	radius := c.Primary.RadiusMeters()
-
-	// Below the floor: high above the atmosphere cutoff → q ≈ 0.
-	c.ChuteState = spacecraft.ChuteArmed
-	c.State.R = orbital.Vec3{X: radius + c.Primary.Atmosphere.CutoffAltitude + 1000}
-	c.State.V = orbital.Vec3{Z: 50}
-	if maybeDeployParachute(c) {
-		t.Errorf("chute deployed above the atmosphere cutoff (q≈0), want stay armed")
+	at := func(altM, vDown float64) bool {
+		c.ChuteState = spacecraft.ChuteArmed
+		c.State.R = orbital.Vec3{X: radius + altM}
+		c.State.V = orbital.Vec3{X: -vDown}
+		return maybeDeployParachute(c)
 	}
-	if c.ChuteState != spacecraft.ChuteArmed {
-		t.Errorf("state changed off the armed floor: %v", c.ChuteState)
+	for _, v := range []float64{0, 40, 3000} { // 3 km/s is q far above the old 1,000 Pa floor
+		if at(ChuteOpenAltM+0.001, v) {
+			t.Errorf("opened 1 mm above %v m at %v m/s", ChuteOpenAltM, v)
+		}
+		if c.ChuteState != spacecraft.ChuteArmed {
+			t.Errorf("state = %v above the height, want ARMED", c.ChuteState)
+		}
 	}
-
-	// Above the floor: at the surface with a fast descent → q ≫ QMin.
-	c.State.R = orbital.Vec3{X: radius}
-	c.State.V = orbital.Vec3{X: -300}
-	if !maybeDeployParachute(c) {
-		t.Fatalf("chute did not deploy at the surface with a 300 m/s descent (q ≫ QMin)")
+	if !at(ChuteOpenAltM, 40) {
+		t.Errorf("did not open at exactly %v m", ChuteOpenAltM)
 	}
 	if c.ChuteState != spacecraft.ChuteDeployed {
-		t.Errorf("state = %v, want Deployed", c.ChuteState)
+		t.Errorf("state = %v after opening, want DEPLOYED", c.ChuteState)
+	}
+	// armed low: at once, at the speed it would fall at without air (Earth, 40.2 m/s)
+	if !at(1000, 40.2) {
+		t.Errorf("armed at 1 km at terminal speed did not open")
+	}
+	// one chute, one height: a body with no air never opens it
+	c.Primary.Atmosphere = nil
+	if at(1000, 40.2) {
+		t.Errorf("opened on a body with no air")
 	}
 }
 
 // TestParachuteDeployOnlyFromArmed — a stowed chute never auto-deploys
-// (the player must arm it first), and a deployed chute is terminal
+// (the player must arm it first), and a deployed or cut chute is terminal
 // (maybeDeployParachute is a no-op once up).
 func TestParachuteDeployOnlyFromArmed(t *testing.T) {
 	_, c := crashTestPrimaryFor(t)
@@ -62,15 +70,40 @@ func TestParachuteDeployOnlyFromArmed(t *testing.T) {
 	if maybeDeployParachute(c) {
 		t.Errorf("deployed chute reported a fresh transition (should be terminal no-op)")
 	}
+	c.ChuteState = spacecraft.ChuteCut
+	if maybeDeployParachute(c) || c.ChuteState != spacecraft.ChuteCut {
+		t.Errorf("a cut chute opened again, state=%v", c.ChuteState)
+	}
 }
 
-// coRotate adds the surface co-rotation velocity (ω×r, the same axis
-// the chute's air-relative frame uses) to the craft's inertial velocity,
-// so its air-relative velocity v_rel = V − ω×r equals whatever
-// setImpactState set. Models a vessel descending *with* the air (the
-// realistic chute case) rather than at rest in the inertial frame.
-func coRotate(c *spacecraft.Spacecraft) {
-	c.State.V = c.State.V.Add(physics.AtmosphereOmega(c.Primary).Cross(c.State.R))
+// ADR 0069 decision 7: after the cut the vessel lands on the engine route, and
+// the nose rule applies again. Same slow contact, nose sideways: the open chute
+// lands it (nose waived), the cut chute on a CanSoftLand vessel crashes on the
+// nose, level it lands on the engine, and without CanSoftLand it crashes.
+func TestCutChuteLandsOnEngineRouteWithNoseRule(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		state    spacecraft.ChuteState
+		soft     bool
+		nose     orbital.Vec3
+		wantLand bool
+	}{
+		{"open chute, nose sideways", spacecraft.ChuteDeployed, true, orbital.Vec3{Y: 1}, true},
+		{"cut, nose sideways", spacecraft.ChuteCut, true, orbital.Vec3{Y: 1}, false},
+		{"cut, nose up", spacecraft.ChuteCut, true, orbital.Vec3{X: 1}, true},
+		{"cut, no landing engine", spacecraft.ChuteCut, false, orbital.Vec3{X: 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, c := crashTestPrimaryFor(t)
+			c.CanSoftLand = tc.soft
+			setImpactState(c, 3, tc.nose)
+			c.ChuteState = tc.state
+			w.integrateOneCraft(c, w.Clock.BaseStep)
+			if c.Landed != tc.wantLand || c.Crashed == tc.wantLand {
+				t.Errorf("Landed=%v Crashed=%v, want landed=%v", c.Landed, c.Crashed, tc.wantLand)
+			}
+		})
+	}
 }
 
 // TestChuteRouteSoftLandsDespiteCoRotation — the marquee case + the
@@ -85,8 +118,7 @@ func TestChuteRouteSoftLandsDespiteCoRotation(t *testing.T) {
 	w, c := crashTestPrimaryFor(t)
 	c.CanSoftLand = false
 	noseSideways := orbital.Vec3{Y: 1}
-	setImpactState(c, 3, noseSideways) // 3 m/s air-relative descent
-	coRotate(c)                        // huge inertial |V| from surface co-rotation
+	setImpactState(c, 3, noseSideways) // 3 m/s over the ground; inertial |V| carries the surface's spin
 	c.ChuteState = spacecraft.ChuteDeployed
 	// Guard the test's premise: inertial |V| must be well above V_CRIT,
 	// else the v_rel-vs-inertial distinction isn't actually exercised.
@@ -111,7 +143,6 @@ func TestChuteRouteCrashesAboveVCrit(t *testing.T) {
 	c.CanSoftLand = false
 	localUp := orbital.Vec3{X: 1}
 	setImpactState(c, 40, localUp) // 40 m/s air-relative > V_CRIT
-	coRotate(c)
 	c.ChuteState = spacecraft.ChuteDeployed
 	w.integrateOneCraft(c, w.Clock.BaseStep)
 	if !c.Crashed {
@@ -124,11 +155,13 @@ func TestChuteRouteCrashesAboveVCrit(t *testing.T) {
 
 // TestArmedChuteStillCrashes — an ARMED (not yet deployed) chute gives
 // no soft-land qualification. A capsule that hits with the chute armed
-// but never inflated (e.g. airless body, or contact before the q floor)
-// Crashes like any non-CanSoftLand vessel.
+// but never inflated (an airless body, where it never opens) Crashes like
+// any non-CanSoftLand vessel. On a body with air an armed chute opens at
+// once below ChuteOpenAltM, so contact there is never undeployed.
 func TestArmedChuteStillCrashes(t *testing.T) {
 	w, c := crashTestPrimaryFor(t)
 	c.CanSoftLand = false
+	c.Primary.Atmosphere = nil
 	localUp := orbital.Vec3{X: 1}
 	setImpactState(c, 3, localUp)
 	c.ChuteState = spacecraft.ChuteArmed
@@ -241,44 +274,116 @@ func TestParachuteCapabilitySurvivesUndock(t *testing.T) {
 	}
 }
 
-// TestWarpClampedDuringChuteDescent — a live (armed or deployed) chute
-// inside the atmosphere caps warp to 10×, like an active burn. Without
-// it a single high-warp tick (one giant sub-step) could leap past the q
-// deploy window (auto-deploy missed → crash undeployed) or inflate the
-// canopy in one integration step (the instant-inflation overshoot ADR
-// 0008 banked). The clamp guarantees fine sub-steps so the per-tick /
-// per-sub-step deploy check resolves the crossing. v0.12 Slice 3.
-func TestWarpClampedDuringChuteDescent(t *testing.T) {
+// TestChuteStateDoesNotCapWarp: a live chute no longer holds warp to 10x (it
+// did until the 1.8 km height rule, StepDragSafe and the bisected opening made
+// a coarse tick safe). The same orbit reads the same warp stowed, armed and
+// deployed; TestDragonFlightRealTimeAtHeldWarp pins the descent itself.
+func TestChuteStateDoesNotCapWarp(t *testing.T) {
 	w, _ := NewWorld()
-	w.Clock.WarpIdx = len(WarpFactors) - 1 // max warp selected
+	w.Clock.WarpIdx = len(WarpFactors) - 1
 	c := w.ActiveCraft()
-	mu := c.Primary.GravitationalParameter()
-	// Circular orbit at 100 km — inside Earth's 150 km atmosphere cutoff,
-	// but a sane orbit so the period clamp stays generous and the chute
-	// cap is what's actually being measured.
-	r := c.Primary.RadiusMeters() + 100_000
+	r := c.Primary.RadiusMeters() + 100_000 // inside Earth's 150 km cutoff
 	c.State.R = orbital.Vec3{X: r}
-	c.State.V = orbital.Vec3{Y: math.Sqrt(mu / r)}
+	c.State.V = orbital.Vec3{Y: math.Sqrt(c.Primary.GravitationalParameter() / r)}
 	c.HasParachute = true
-
-	c.ChuteState = spacecraft.ChuteArmed
-	if eff := w.EffectiveWarp(); eff != 10 {
-		t.Errorf("armed chute in atmosphere should cap warp to 10×, got %.0f", eff)
-	}
-	c.ChuteState = spacecraft.ChuteDeployed
-	if eff := w.EffectiveWarp(); eff != 10 {
-		t.Errorf("deployed chute in atmosphere should cap warp to 10×, got %.0f", eff)
-	}
-	// Stowed → no chute clamp; warp returns to the (generous) period cap.
 	c.ChuteState = spacecraft.ChuteStowed
-	if eff := w.EffectiveWarp(); eff <= 10 {
-		t.Errorf("stowed chute should not force the 10× cap, got %.0f", eff)
+	stowed := w.EffectiveWarp()
+	for _, st := range []spacecraft.ChuteState{spacecraft.ChuteArmed, spacecraft.ChuteDeployed} {
+		c.ChuteState = st
+		if eff := w.EffectiveWarp(); eff != stowed || eff <= 10 {
+			t.Errorf("%v chute reads %.0fx, stowed reads %.0fx (want equal, above 10x)", st, eff, stowed)
+		}
 	}
-	// Live chute but above the atmosphere cutoff → no chute clamp.
-	c.ChuteState = spacecraft.ChuteArmed
-	c.State.R = orbital.Vec3{X: c.Primary.RadiusMeters() + c.Primary.Atmosphere.CutoffAltitude + 1000}
-	c.State.V = orbital.Vec3{Y: math.Sqrt(mu / c.State.R.Norm())}
-	if eff := w.EffectiveWarp(); eff <= 10 {
-		t.Errorf("armed chute above the atmosphere cutoff should not clamp, got %.0f", eff)
+}
+
+// TestChuteOpeningFastInThickAirDoesNotOvershoot — #935 / ADR 0069 guard 4:
+// a Token Pod on Kern with its chute armed at 5 km opens at ~1,375 m/s. One
+// step's drag then exceeded the airspeed (k·v·dt = 354), reversed the
+// vessel and threw it off at 7e8 m/s, neither landed nor crashed. The pod
+// must only slow down and end on the ground, and the forecast's step must
+// agree.
+func TestChuteOpeningFastInThickAirDoesNotOvershoot(t *testing.T) {
+	w, err := NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cycleToSystem(t, w, "Lumen")
+	c, err := w.SpawnCraft(SpawnSpec{LoadoutID: "Token-Pod", ParentBodyID: "kern", AltitudeM: 100e3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, x := range w.Crafts {
+		if x == c {
+			w.SetActiveCraftIdx(i)
+		}
+	}
+	rHat := orbital.Vec3{X: 1}
+	c.State.R = rHat.Scale(c.Primary.RadiusMeters() + 5000)
+	c.State.V = physics.AtmosphereOmega(c.Primary).Cross(c.State.R).Add(rHat.Scale(-1375))
+	c.State.M = c.TotalMass()
+	c.ArmParachute()
+	start := physics.AirRelativeVelocity(c.State.R, c.State.V, c.Primary).Norm()
+	w.Clock.WarpIdx = 0
+	for i := 0; i < 20000 && !c.Landed && !c.Crashed; i++ {
+		w.Tick()
+		if v := physics.AirRelativeVelocity(c.State.R, c.State.V, c.Primary).Norm(); v > start*1.01 {
+			t.Fatalf("tick %d: air-relative speed %.0f m/s exceeds the entry speed %.0f (drag step overshot)", i, v, start)
+		}
+	}
+	if !c.Landed && !c.Crashed {
+		t.Fatalf("pod is neither landed nor crashed: speed %.3g m/s", c.State.V.Norm())
+	}
+}
+
+// TestPredictStepDragNeverReversesAirflow — the forecast's propagator takes
+// the same drag-safe step: a chute-sized BC at 1,375 m/s in Kern air leaves
+// the air-relative velocity pointing the way it did.
+func TestPredictStepDragNeverReversesAirflow(t *testing.T) {
+	w, err := NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cycleToSystem(t, w, "Lumen")
+	c, err := w.SpawnCraft(SpawnSpec{LoadoutID: "Token-Pod", ParentBodyID: "kern", AltitudeM: 100e3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rHat := orbital.Vec3{X: 1}
+	s := physics.StateVector{R: rHat.Scale(c.Primary.RadiusMeters() + 5000), M: 1}
+	s.V = physics.AtmosphereOmega(c.Primary).Cross(s.R).Add(rHat.Scale(-1375))
+	next := predictStep(s, c.Primary.GravitationalParameter(), atmosphereMaxStepSec, c.Primary, spacecraft.ChuteDeployedBC)
+	rel := physics.AirRelativeVelocity(next.R, next.V, c.Primary)
+	if rel.Dot(rHat) > 0 || rel.Norm() > 1375 {
+		t.Fatalf("forecast step reversed or sped the airflow: v_rel %+v", rel)
+	}
+}
+
+// The canopy opens where the path crosses ChuteOpenAltM, not at the end of the
+// step that ends below it: a 0.5 s step at 950 m/s opened up to 475 m late, and
+// the touchdown moved with the step (ADR 0069 slice 9). A straight 100 m/s fall
+// from 1860 m, one 1 s step: it crosses at 0.6 s. Equal cases: starting at the
+// height is not a crossing (it opens at once, maybeDeployParachute), ending at
+// it is.
+func TestChuteOpeningWithinFindsTheCrossing(t *testing.T) {
+	radius := 6371e3
+	fall := func(s physics.StateVector, h float64) physics.StateVector {
+		s.R.X += s.V.X * h
+		return s
+	}
+	at := func(alt float64) physics.StateVector {
+		return physics.StateVector{R: orbital.Vec3{X: radius + alt}, V: orbital.Vec3{X: -100}}
+	}
+	tau, mid, ok := chuteOpeningWithin(at(ChuteOpenAltM+60), 1, radius, fall)
+	if !ok || math.Abs(tau-0.6) > 1e-6 || mid.R.Norm()-radius < ChuteOpenAltM || mid.R.Norm()-radius > ChuteOpenAltM+1e-4 {
+		t.Errorf("crossing at %.6f s, ok=%v, alt %.5f, want 0.6 s, just above %v", tau, ok, mid.R.Norm()-radius, ChuteOpenAltM)
+	}
+	if _, _, ok := chuteOpeningWithin(at(ChuteOpenAltM), 1, radius, fall); ok {
+		t.Error("a step that starts at the height crossed it")
+	}
+	if tau, _, ok := chuteOpeningWithin(at(ChuteOpenAltM+100), 1, radius, fall); !ok || math.Abs(tau-1) > 1e-6 {
+		t.Errorf("a step that ends exactly at the height: tau %.6f ok=%v, want 1 s", tau, ok)
+	}
+	if _, _, ok := chuteOpeningWithin(at(ChuteOpenAltM+100.001), 1, radius, fall); ok {
+		t.Error("a step that ends 1 mm above the height crossed it")
 	}
 }

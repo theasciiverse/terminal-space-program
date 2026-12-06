@@ -30,6 +30,28 @@ func AtmosphericDensity(primary bodies.CelestialBody, altitude float64) float64 
 	return atm.SurfaceDensity * math.Exp(-altitude/atm.ScaleHeight)
 }
 
+// seaLevelPressurePa is Earth's sea-level pressure, the p_sl the engine Isp
+// blend (ADR 0070) is scaled by.
+const seaLevelPressurePa = 101325.0
+
+// PressureRatio is the ambient pressure at altitude over Earth's sea-level
+// pressure. The density model has no pressure, so it is derived from it the
+// way the model's own exponential implies: hydrostatic balance in an
+// isothermal atmosphere gives p = rho g H, with g the body's surface gravity
+// and H its scale height (Earth: 1.225 x 9.81 x 8500 = 102 kPa, within 1 % of
+// 101.3). Zero for no atmosphere, above the cutoff, and below the surface
+// reads as the surface.
+func PressureRatio(primary bodies.CelestialBody, altitude float64) float64 {
+	atm := primary.Atmosphere
+	r := primary.RadiusMeters()
+	if atm == nil || r <= 0 {
+		return 0
+	}
+	rho := AtmosphericDensity(primary, math.Max(altitude, 0))
+	g := primary.GravitationalParameter() / (r * r)
+	return rho * g * atm.ScaleHeight / seaLevelPressurePa
+}
+
 // MinSpinPeriodSeconds is the floor on a body's rotation period when
 // computing its spin vector. No physical body rotates faster than once
 // per second; clamping here prevents corrupt catalog data from producing
@@ -162,4 +184,35 @@ func DragAccel(r, v orbital.Vec3, primary bodies.CelestialBody, bc float64) orbi
 	// factor: -(0.5 · ρ · v · BC) so we multiply by vRel directly.
 	factor := -0.5 * rho * vRelMag * bc
 	return vRel.Scale(factor)
+}
+
+// DragStepLimit is the largest k·|v_rel|·dt (k = 0.5·ρ·BC, the linear drag
+// rate: dv/dt = -k·|v|·v) one integrator step may take. Past 1 an explicit
+// step removes more than the whole air-relative speed, reverses the vessel
+// and diverges (#935: a chute opening at 1,375 m/s at Kern's 5 km had
+// k·v·dt = 354 and left at 7e8 m/s). At or under it the step is untouched.
+const DragStepLimit = 1.0
+
+// maxDragSubsteps bounds the work one step may split into.
+const maxDragSubsteps = 1024
+
+// StepDragSafe advances s by dt with step, split into equal sub-steps when a
+// single step would exceed DragStepLimit. The split is sized once from the
+// state at the start, where the drag rate is highest on a decelerating
+// vessel. When no split is needed it is exactly step(s, dt).
+func StepDragSafe(s StateVector, dt float64, primary bodies.CelestialBody, bc float64, step func(StateVector, float64) StateVector) StateVector {
+	n := 1
+	if bc > 0 && primary.Atmosphere != nil {
+		if rho := AtmosphericDensity(primary, s.R.Norm()-primary.RadiusMeters()); rho > 0 {
+			vRel := AirRelativeVelocity(s.R, s.V, primary).Norm()
+			if x := 0.5 * rho * bc * vRel * dt / DragStepLimit; x > 1 {
+				n = int(math.Min(math.Ceil(x), maxDragSubsteps))
+			}
+		}
+	}
+	h := dt / float64(n)
+	for i := 0; i < n; i++ {
+		s = step(s, h)
+	}
+	return s
 }

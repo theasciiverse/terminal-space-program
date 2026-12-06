@@ -17,8 +17,8 @@ import (
 func TestHelpDockingRowsFitDesignSizeUncut(t *testing.T) {
 	h := NewHelp(chipTestTheme())
 	touched := map[string]map[string]bool{
-		"CAMERA & VIEW": {"o": true},
-		"TIME & WARP":   {".": true, "warp caps": true},
+		"CAMERA & VIEW": {"o": true, "o (on ground)": true},
+		"TIME & WARP":   {".": true, "warp caps": true, "ground": true},
 		"VESSEL":        {"U": true, "U (cross-player)": true},
 	}
 	checked := 0

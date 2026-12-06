@@ -56,11 +56,19 @@ type Part struct {
 	Description string `json:"description,omitempty"`
 
 	// Physical numbers (units mirror Stage exactly).
-	DryMassKg            float64 `json:"dry_mass_kg"`
-	FuelMassKg           float64 `json:"fuel_mass_kg,omitempty"`
-	FuelCapacityKg       float64 `json:"fuel_capacity_kg,omitempty"`
-	ThrustN              float64 `json:"thrust_n,omitempty"`
-	IspS                 float64 `json:"isp_s,omitempty"`
+	DryMassKg      float64 `json:"dry_mass_kg"`
+	FuelMassKg     float64 `json:"fuel_mass_kg,omitempty"`
+	FuelCapacityKg float64 `json:"fuel_capacity_kg,omitempty"`
+	ThrustN        float64 `json:"thrust_n,omitempty"`
+	IspS           float64 `json:"isp_s,omitempty"`
+	// IspSLS / IspVacS / ThrustAt (ADR 0070): the engine's sea-level and
+	// vacuum Isp, and which one ThrustN is rated at ("sl" or "vac"). A part
+	// that states only isp_s is flat (both equal it). Part.engine fills the
+	// unstated side; ThrustVacN is set only by composePart.
+	IspSLS               float64 `json:"isp_sl_s,omitempty"`
+	IspVacS              float64 `json:"isp_vac_s,omitempty"`
+	ThrustAt             string  `json:"thrust_at,omitempty"`
+	ThrustVacN           float64 `json:"-"`
 	MonopropMassKg       float64 `json:"monoprop_mass_kg,omitempty"`
 	MonopropCapacityKg   float64 `json:"monoprop_capacity_kg,omitempty"`
 	RCSThrustN           float64 `json:"rcs_thrust_n,omitempty"`
@@ -83,13 +91,25 @@ type Part struct {
 	// Capability flags (per-stage, mirror Stage).
 	CanSoftLand  bool `json:"can_soft_land,omitempty"`
 	HasParachute bool `json:"has_parachute,omitempty"`
+	// LandingThrottle (ADR 0069 decision 10) marks the part for a one-burn
+	// landing and is the largest throttle the landing burn may use (a Falcon
+	// first stage lands on one engine of nine: 1/9). 0 = not marked.
+	LandingThrottle float64 `json:"landing_throttle,omitempty"`
+	// SuperThrustN / SuperIspS (ADR 0069 decision 6): a second engine on the
+	// same tank, selected by ENGINE mode superdraco. 0 = none.
+	SuperThrustN float64 `json:"super_thrust_n,omitempty"`
+	SuperIspS    float64 `json:"super_isp_s,omitempty"`
 
 	// Forward-compatible attributes consumed by cycle 2 (ADR 0027 — comms).
 	// Declared in the schema now so it stays stable; C1 ignores them.
 	// CommandSource is "crewed" | "probe" | "none" (empty == none);
 	// Antenna declares the part's antenna {kind, power}.
-	CommandSource string   `json:"command_source,omitempty"`
-	Antenna       *Antenna `json:"antenna,omitempty"`
+	CommandSource string `json:"command_source,omitempty"`
+	// NavSigmaM (ADR 0067 decision 3) is the (along, across) 1-sigma of the
+	// landing computer's site error with no link, on the command part. Absent
+	// means modern. Hash-free and overlay-moddable like the rest of the part.
+	NavSigmaM []float64 `json:"nav_sigma_m,omitempty"`
+	Antenna   *Antenna  `json:"antenna,omitempty"`
 
 	// Ports (ADR 0053 §2-3) lists the docking ports this part carries.
 	// Today at most one entry, the top end (`"ports": [{"end": "top"}]`); a
@@ -242,12 +262,16 @@ func (w CatalogWarning) Error() string {
 // counterpart and is dropped. The comms attributes (command_source /
 // antenna, ADR 0027) DO ride onto the Stage now (cycle 2 / C2-1).
 func (p Part) ToStage() Stage {
+	tv, sl, vac, isp := p.engine()
 	st := Stage{
 		DryMass:              p.DryMassKg,
 		FuelMass:             p.FuelMassKg,
 		FuelCapacity:         p.FuelCapacityKg,
 		Thrust:               p.ThrustN,
-		Isp:                  p.IspS,
+		Isp:                  isp,
+		ThrustVac:            tv,
+		IspSL:                sl,
+		IspVac:               vac,
 		MonopropMass:         p.MonopropMassKg,
 		MonopropCap:          p.MonopropCapacityKg,
 		RCSThrust:            p.RCSThrustN,
@@ -265,10 +289,16 @@ func (p Part) ToStage() Stage {
 		LaunchSpriteHasLegs:  p.LaunchSpriteHasLegs,
 		CanSoftLand:          p.CanSoftLand,
 		HasParachute:         p.HasParachute,
+		LandingThrottle:      p.LandingThrottle,
+		SuperThrust:          p.SuperThrustN,
+		SuperIsp:             p.SuperIspS,
 		CommandSource:        p.CommandSource,
 		PartPorts:            topPorts(p.Ports),
 		CargoKg:              p.CargoKg,
 		CargoHold:            p.CargoHold,
+	}
+	if len(p.NavSigmaM) == 2 {
+		st.NavSigmaAlongM, st.NavSigmaAcrossM = p.NavSigmaM[0], p.NavSigmaM[1]
 	}
 	if p.Antenna != nil {
 		st.AntennaKind = p.Antenna.Kind

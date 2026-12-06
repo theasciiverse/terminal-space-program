@@ -125,7 +125,59 @@ import (
 // the truth for every earlier save, so no migration function is needed; the
 // bump exists so a v19 binary refuses a v20 envelope instead of dropping the
 // holds and swinging every released piece to prograde.
-const SchemaVersion = 20
+//
+// ADR 0066 bumps to v21 - Payload.sites / next_site_id and Target.site_id:
+// your flags and wrecks and a target aimed at one. Absent decodes to no sites,
+// the truth for every earlier save; migrateV20PayloadToV21 only primes the id
+// counter. The bump makes a v20 binary refuse a v21 envelope instead of
+// dropping the sites and a site target.
+//
+// ADR 0067 bumps to v22 - Craft.landing, the Site+ landing autopilot (engaged,
+// phase, ROD, aim offset, and the navigation-error pair reserved at zero for
+// slice 4). Absent decodes to not engaged with zero offsets, the truth for
+// every earlier save; migrateV21PayloadToV22 drops any autopilot a v21 envelope
+// carries (none can). The bump makes a v21 binary refuse a v22 envelope instead
+// of dropping a booster's mid-brake state.
+//
+// ADR 0067 P22 bumps to v23 - Craft.nav_mode, each vessel's own navball frame.
+// Absent decodes to ORBIT; migrateV22PayloadToV23 copies the old envelope
+// nav_mode onto the active vessel (the others start on ORBIT). The envelope
+// key is read for that and no longer written. The bump makes a v22 binary
+// refuse a v23 envelope instead of dropping every vessel's frame.
+//
+// ADR 0068 S6 bumps to v24 - Site.lz_count / lz_names, Target.lz and
+// Craft.lz_claim: a site's LZs, the LZ chosen on the t card and the LZ a vessel
+// holds. All additive: a v23 save reads one LZ, auto and no claim, so there is
+// no transform and no migrate function.
+//
+// ADR 0069 S11 bumps to v25 - Stage.recover_mode / recover_site_id (the pad's
+// `recover:` choice per stage), held_kg (the reserve held at cutoff),
+// booster_half (a split booster's mark, so a reload does not infer it from the
+// thrust) and thrust_vac / isp_sl / isp_vac (ADR 0070's engine figures for a
+// stage the catalog does not name). All additive and omitempty: a v24 save
+// reads every stage as recovery none, nothing held, no half mark (the thrust
+// rule still finds a half) and the catalog's Isp pair, so there is no transform
+// and no migrate function; the bump makes a v24 binary refuse a v25 envelope
+// instead of dropping a stage's recovery.
+const SchemaVersion = 25
+
+// LandingWire is spacecraft.LandingAutopilot on the wire (schema v22). Only
+// state that cannot be re-derived is saved: the brake's pitch-up, track plane
+// and stopping distance re-converge on the next tick.
+type LandingWire struct {
+	Engaged      bool    `json:"engaged,omitempty"`
+	Nose         bool    `json:"nose,omitempty"` // fix E: additive in v22; absent = full autopilot
+	Phase        int     `json:"phase,omitempty"`
+	ROD          bool    `json:"rod,omitempty"`
+	RODRateMps   float64 `json:"rod_rate_mps,omitempty"`
+	ThrottleHeld bool    `json:"throttle_held,omitempty"`
+	AimAlongM    float64 `json:"aim_along_m,omitempty"`
+	AimAcrossM   float64 `json:"aim_across_m,omitempty"`
+	NavAlongM    float64 `json:"nav_along_m,omitempty"`
+	NavAcrossM   float64 `json:"nav_across_m,omitempty"`
+	NavSeeded    bool    `json:"nav_seeded,omitempty"`
+	NavFixed     bool    `json:"nav_fixed,omitempty"` // additive in v22 (ADR 0004: omitempty, no bump); absent = an update may still fire
+}
 
 // RaiseWire is spacecraft.RaiseOrder on the wire (StartAt as UnixNano).
 type RaiseWire struct {
@@ -187,6 +239,9 @@ type Payload struct {
 	NextCraftID    uint64             `json:"next_craft_id,omitempty"` // v0.14.x / schema v7: monotonic craft-ID counter (ADR 0012).
 	NameCounters   map[string]uint64  `json:"name_counters,omitempty"` // schema v17 (ADR 0059 decision 7): highest number handed out per name prefix.
 	GameFolder     string             `json:"game_folder,omitempty"`   // schema v19: Flight Recording folder of this game.
+	Sites          []Site             `json:"sites,omitempty"`         // schema v21 (ADR 0066): your own flags and wrecks.
+	NextSiteID     uint64             `json:"next_site_id,omitempty"`  // schema v21: monotonic site-id counter.
+	SaveID         string             `json:"save_id,omitempty"`       // #891: identity of this game for the session site ledger. Additive omitempty, no schema bump; an older save gets one on load.
 	NextNodeID     uint64             `json:"next_node_id,omitempty"`  // v0.16: monotonic node-ID counter (ADR 0016). Additive omitempty, no schema bump; EnsureNodeIDs reprimes on load.
 	Nodes          []Node             `json:"nodes,omitempty"`
 	ActiveBurn     *ActiveBurn        `json:"active_burn,omitempty"`
@@ -223,6 +278,32 @@ type Target struct {
 	CraftIdx   int    `json:"craft_idx,omitempty"` // pre-v7 (read-only for migration)
 	CraftID    uint64 `json:"craft_id,omitempty"`  // v7+ stable ID
 	GhostOwner string `json:"ghost_owner,omitempty"`
+	SiteID     uint64 `json:"site_id,omitempty"` // schema v21 (ADR 0066)
+	LZ         int    `json:"lz,omitempty"`      // schema v24 (ADR 0068): 0 = auto
+}
+
+// LZClaimWire is spacecraft.LZClaim on the wire (schema v24).
+type LZClaimWire struct {
+	Owner  string `json:"owner,omitempty"`
+	SiteID uint64 `json:"site_id"`
+	N      int    `json:"n"`
+}
+
+// Site is sim.Site on the wire (schema v21).
+type Site struct {
+	ID            uint64   `json:"id"`
+	Body          string   `json:"body"`
+	System        string   `json:"system"`
+	LatDeg        float64  `json:"lat_deg"`
+	LonDeg        float64  `json:"lon_deg"`
+	Kind          int      `json:"kind,omitempty"`
+	Name          string   `json:"name"`
+	CraftID       uint64   `json:"craft_id,omitempty"`
+	Owner         string   `json:"owner,omitempty"`
+	PlantedAtNano int64    `json:"planted_at_nano,omitempty"`
+	UpdatedAtNano int64    `json:"updated_at_nano,omitempty"`
+	LZCount       int      `json:"lz_count,omitempty"` // schema v24 (ADR 0068): absent = one LZ
+	LZNames       []string `json:"lz_names,omitempty"`
 }
 
 // Vec3 is the wire form of orbital.Vec3.
@@ -358,10 +439,13 @@ type Craft struct {
 	// LiftoffSimTime (schema v18, ADR 0062): UnixNano, absent = never lifted off.
 	LiftoffSimTimeNano int64 `json:"liftoff_sim_time,omitempty"`
 
-	BatchID                   uint64     `json:"batch_id,omitempty"`
-	BatchLead                 bool       `json:"batch_lead,omitempty"`
-	BatchClampExemptUntilNano int64      `json:"batch_clamp_exempt_until_unix_nano,omitempty"`
-	Raise                     *RaiseWire `json:"raise,omitempty"`
+	BatchID                   uint64       `json:"batch_id,omitempty"`
+	BatchLead                 bool         `json:"batch_lead,omitempty"`
+	BatchClampExemptUntilNano int64        `json:"batch_clamp_exempt_until_unix_nano,omitempty"`
+	Raise                     *RaiseWire   `json:"raise,omitempty"`
+	Landing                   *LandingWire `json:"landing,omitempty"`  // schema v22 (ADR 0067)
+	LZClaim                   *LZClaimWire `json:"lz_claim,omitempty"` // schema v24 (ADR 0068): absent = no claim
+	NavMode                   int          `json:"nav_mode,omitempty"` // schema v23 (ADR 0067 P22): this vessel's navball frame; ORBIT=0 omitted
 
 	// Crashed / CanSoftLand / OnPad / LandedLatDeg / LandedLonDeg
 	// (v0.11.4+, schema v6 additive — no bump, per ADR 0004). All
@@ -462,8 +546,39 @@ type Stage struct {
 	HoldKg    float64 `json:"hold_kg,omitempty"`
 	CargoHold bool    `json:"cargo_hold,omitempty"`
 
+	// NavSigmaAlongM / NavSigmaAcrossM (ADR 0067 decision 3, schema 23
+	// additive, NO bump: omitempty): the landing computer's no-link error, so
+	// a VAB-built, edited or loadout-less stack keeps its era. Absent = 0 =
+	// the catalog-run fallback in Spacecraft.NavSigma.
+	NavSigmaAlongM  float64 `json:"nav_sigma_along_m,omitempty"`
+	NavSigmaAcrossM float64 `json:"nav_sigma_across_m,omitempty"`
+
 	// LitWithAbove (ADR 0058, schema v16): the Booster mark. Absent = serial.
 	LitWithAbove bool `json:"lit_with_above,omitempty"`
+
+	// LandingThrottle (ADR 0069 decision 10, additive, NO bump: omitempty):
+	// the one-burn landing mark. Absent = 0 = unmarked, the schedule landing.
+	LandingThrottle float64 `json:"landing_throttle,omitempty"`
+
+	// SuperThrust / SuperIsp (ADR 0069 decision 6, additive, NO bump: omitempty):
+	// the SuperDraco engine of a Dragon. Absent = none.
+	SuperThrust float64 `json:"super_thrust,omitempty"`
+	SuperIsp    float64 `json:"super_isp,omitempty"`
+
+	// RecoverMode / RecoverSiteID / HeldKg / BoosterHalf (ADR 0069 decisions 11,
+	// 12, 15, schema 25): the pad's recovery choice for this stage, the reserve
+	// held at cutoff, and the booster-half mark. Absent = none / 0 / false.
+	RecoverMode   int     `json:"recover_mode,omitempty"`
+	RecoverSiteID uint64  `json:"recover_site_id,omitempty"`
+	HeldKg        float64 `json:"held_kg,omitempty"`
+	BoosterHalf   bool    `json:"booster_half,omitempty"`
+
+	// ThrustVac / IspSL / IspVac (ADR 0070, schema 25): the engine's catalog
+	// figures, so a stage the catalog does not name (a VAB-built one) keeps its
+	// Isp curve across a reload. Absent = flat, or looked up by RestoreEngine.
+	ThrustVac float64 `json:"thrust_vac,omitempty"`
+	IspSL     float64 `json:"isp_sl,omitempty"`
+	IspVac    float64 `json:"isp_vac,omitempty"`
 }
 
 // PortWire mirrors spacecraft.PartPort on the wire.
@@ -485,6 +600,8 @@ type Node struct {
 	DurationNano    int64   `json:"duration_nano"`
 	PrimaryID       string  `json:"primary_id"`
 	Event           int     `json:"event,omitempty"`
+	// Engine (R9, additive under schema 25, no bump): the engine the burn was planned for; absent = main, then the load rule.
+	Engine int `json:"engine,omitempty"`
 	Throttle        float64 `json:"throttle,omitempty"`
 	// TargetCraftIdx is the retired pre-v7 one-based slate idx the node
 	// was bound to. Retained only to read v6 saves; migrateV6PayloadToV7
@@ -602,6 +719,7 @@ type DockedComponent struct {
 // cleanly: absent → 0.0 unmarshals → world.go's stepThrust defaults
 // to 1.0 (the universal pre-v0.7.6 behaviour).
 type ActiveBurn struct {
+	Engine      int     `json:"engine,omitempty"` // as Node.Engine
 	Mode        int     `json:"mode"`
 	DVRemaining float64 `json:"dv_remaining"`
 	EndTimeNano int64   `json:"end_time_unix_nano"`
@@ -781,9 +899,33 @@ func Load(path string) (*sim.World, error) {
 	if f.Version < 15 {
 		migrateV14PayloadToV15(&f.Payload)
 	}
+	// schema v21 (ADR 0066): sites and Target.SiteID are additive; the
+	// migration primes the id counter past any site already present.
+	if f.Version < 21 {
+		migrateV20PayloadToV21(&f.Payload)
+	}
+	// schema v22 (ADR 0067): the landing autopilot is additive; a v21 envelope
+	// carries none.
+	if f.Version < 22 {
+		migrateV21PayloadToV22(&f.Payload)
+	}
+	// schema v23 (ADR 0067 P22): the frame moves from the envelope onto the
+	// active vessel.
+	if f.Version < 23 {
+		migrateV22PayloadToV23(&f.Payload)
+	}
 	// Identity bumps (v10, v11, v14, v16, v17) have no transform: absent keys
 	// decode to the truth, and TestIdentityBumpsLoadUnchanged pins that.
-	return worldFromPayload(f.Payload, systems)
+	w, err := worldFromPayload(f.Payload, systems)
+	if err != nil {
+		return nil, err
+	}
+	// schema v21 (#881): a wreck from before the impact point was stored has
+	// none; adopt the sub-point under it now and plant its wreck site.
+	if f.Version < 21 {
+		w.AdoptOldWrecks()
+	}
+	return w, nil
 }
 
 func payloadFromWorld(w *sim.World) Payload {
@@ -806,7 +948,8 @@ func payloadFromWorld(w *sim.World) Payload {
 	// v0.9.3+: persist NavMode. NavOrbit=0 round-trips as omitempty so
 	// pre-v0.9.3 saves (which never carried the field) load with the
 	// default-frame behaviour they were written under.
-	p.NavMode = int(w.NavMode)
+	// Schema v23: the frame is per vessel (Craft.nav_mode, written below); the
+	// envelope key is read-only, for the v22 migration.
 	// v0.8.1+: Crafts becomes the wire form. Each craft carries its
 	// own Nodes / ActiveBurn / AttitudeMode / EngineMode (per-craft
 	// burn state). Pre-v5 saves had these on the Payload; the load
@@ -818,12 +961,24 @@ func payloadFromWorld(w *sim.World) Payload {
 		}
 		// The per-craft projection lives in craft_wire.go so ONE craft can be
 		// persisted on its own (ADR 0040's durable dock payloads).
-		p.Crafts = append(p.Crafts, CraftToWire(c))
+		wc := CraftToWire(c)
+		if c == w.ActiveCraft() {
+			wc.NavMode = int(w.NavMode) // the live frame is the active vessel's; switch-away stored the rest
+		}
+		p.Crafts = append(p.Crafts, wc)
 	}
 	p.ActiveCraftIdx = w.ActiveCraftIdx
 	p.NextCraftID = w.NextCraftID
 	p.NameCounters = maps.Clone(w.NameCounters)
 	p.GameFolder = w.GameFolder
+	for _, st := range w.Sites {
+		p.Sites = append(p.Sites, Site{ID: st.ID, Body: st.Body, System: st.System, LatDeg: st.LatDeg, LonDeg: st.LonDeg,
+			Kind: int(st.Kind), Name: st.Name, CraftID: st.CraftID, Owner: st.Owner,
+			PlantedAtNano: st.PlantedAtNano, UpdatedAtNano: st.UpdatedAtNano,
+			LZCount: st.LZCount, LZNames: st.LZNames})
+	}
+	p.NextSiteID = w.NextSiteID
+	p.SaveID = w.SaveID
 	p.NextNodeID = w.NextNodeID
 	p.Missions = missions.Clone(w.Missions)
 	return p
@@ -880,9 +1035,6 @@ func worldFromPayload(p Payload, systems []bodies.System) (*sim.World, error) {
 	// The payload-level field is read here only for backwards-compat
 	// — assigned to the active craft after Crafts are loaded (see the
 	// reconcile block past the loop).
-	// v0.9.3+: restore NavMode. Absent field → zero → NavOrbit (the
-	// pre-v0.9.3 default frame).
-	w.NavMode = sim.NavMode(p.NavMode)
 	w.Calculator = orbital.ForSystem(w.System())
 
 	// v0.8.1+: load path translates the pre-v5 singular Craft field
@@ -905,6 +1057,16 @@ func worldFromPayload(p Payload, systems []bodies.System) (*sim.World, error) {
 	w.NextCraftID = p.NextCraftID
 	w.NameCounters = maps.Clone(p.NameCounters)
 	w.GameFolder = p.GameFolder
+	for _, st := range p.Sites {
+		w.Sites = append(w.Sites, sim.Site{ID: st.ID, Body: st.Body, System: st.System, LatDeg: st.LatDeg, LonDeg: st.LonDeg,
+			Kind: sim.SiteKind(st.Kind), Name: st.Name, CraftID: st.CraftID, Owner: st.Owner,
+			PlantedAtNano: st.PlantedAtNano, UpdatedAtNano: st.UpdatedAtNano,
+			LZCount: st.LZCount, LZNames: st.LZNames})
+	}
+	w.NextSiteID = p.NextSiteID
+	if w.SaveID = p.SaveID; w.SaveID == "" {
+		w.SaveID = sim.NewSaveID()
+	}
 	w.NextNodeID = p.NextNodeID
 	if p.ActiveCraftIdx >= 0 && p.ActiveCraftIdx < len(w.Crafts) {
 		w.ActiveCraftIdx = p.ActiveCraftIdx
@@ -938,6 +1100,7 @@ func worldFromPayload(p Payload, systems []bodies.System) (*sim.World, error) {
 	// see the right binding immediately after load.
 	if active := w.ActiveCraft(); active != nil {
 		w.Target = active.Target
+		w.NavMode = sim.NavMode(active.NavFrame) // schema v23; reconciled on the first tick
 	}
 	// Pre-v5 payload-level Nodes / ActiveBurn → active craft's
 	// fields. The migration assumes pre-v5 saves had a single craft

@@ -89,13 +89,13 @@ func TestEngineBoxSLSAtT42(t *testing.T) {
 	v := NewOrbitView(launchThemeForTest())
 	w := slsAtT42(t)
 	lines := v.buildEngineBox(w)
-	if want := "ENGINE  ● BURN · boosters T-1m02s"; lines[0] != want {
+	if want := "ENGINE  ● BURN · boosters T-56s"; lines[0] != want {
 		t.Errorf("title = %q, want %q", lines[0], want)
 	}
 	if !strings.HasPrefix(strings.TrimLeft(lines[1], " "), "throttle: 100% ● FIRING T+42s") {
 		t.Errorf("throttle row = %q", lines[1])
 	}
-	if want := "  TWR:      2.14"; !strings.HasPrefix(lines[2], "  TWR:") || strings.TrimRight(lines[2], " ") != want {
+	if want := "  TWR:      2.05"; !strings.HasPrefix(lines[2], "  TWR:") || strings.TrimRight(lines[2], " ") != want {
 		t.Errorf("TWR row = %q, want %q", lines[2], want)
 	}
 	assertFits(t, "SLS T+42", lines)
@@ -103,13 +103,13 @@ func TestEngineBoxSLSAtT42(t *testing.T) {
 	// x with the target on all: the core is cut, the solids keep burning.
 	w.ActiveCraft().Throttle = 0
 	lines = v.buildEngineBox(w)
-	if want := "ENGINE  ● BURN · boosters T-1m02s"; lines[0] != want {
+	if want := "ENGINE  ● BURN · boosters T-56s"; lines[0] != want {
 		t.Errorf("core cut: title = %q, want %q", lines[0], want)
 	}
 	if !strings.Contains(lines[1], "0% ● FIRING T+42s") {
 		t.Errorf("core cut: throttle row = %q", lines[1])
 	}
-	if want := "  TWR:      1.66 (max 2.14)"; strings.TrimRight(lines[2], " ") != want {
+	if want := "  TWR:      1.66 (max 2.05)"; strings.TrimRight(lines[2], " ") != want {
 		t.Errorf("core cut: TWR row = %q, want %q", lines[2], want)
 	}
 	assertFits(t, "SLS T+42 core cut", lines)
@@ -186,6 +186,34 @@ func TestEngineBoxFalconHeavyAtT84(t *testing.T) {
 	}
 	if want := "ENGINE  ● BURN · boosters 100% T-1m05s"; lines[0] != want {
 		t.Errorf("all target: title = %q, want %q", lines[0], want)
+	}
+}
+
+// The Falcon Heavy auto hold (boosters with a recovery place): the row reads
+// `core: 60% (auto)` until BECO and fits the box; the boosters keep their own
+// badge; once the player has moved the core, or the boosters are set to none, the
+// word is gone.
+func TestEngineBoxFalconHeavyAutoCoreHold(t *testing.T) {
+	v := NewOrbitView(launchThemeForTest())
+	w := fhAtT84(t, spacecraft.ThrottleAll)
+	c := w.ActiveCraft()
+	c.Throttle, c.BoosterThrottle = 1, nil // the player's own values: core 100 %, boosters following
+	c.Stages[0].RecoverMode = spacecraft.RecoverLZ
+	lines := v.buildEngineBox(w)
+	if !strings.HasPrefix(lines[1], "  core:     60% (auto) ● FIRING T+1m24s") {
+		t.Errorf("auto hold: throttle row = %q, want core: 60%% (auto) ● FIRING", lines[1])
+	}
+	if want := "ENGINE  ● BURN · boosters 100%"; lines[0] != want { // the cutoff clock waits for a solve
+		t.Errorf("auto hold: title = %q, want the boosters at the player's 100%%: %q", lines[0], want)
+	}
+	assertFits(t, "FH auto hold", lines)
+	c.Stages[0].HeldKg = 1 // BECO
+	if row := v.buildEngineBox(w)[1]; strings.Contains(row, "auto") || !strings.HasPrefix(row, "  throttle: 100%") {
+		t.Errorf("after BECO: row = %q, want the player's 100%% back, no auto", row)
+	}
+	c.Stages[0].HeldKg, c.Stages[0].RecoverMode = 0, spacecraft.RecoverNone
+	if row := v.buildEngineBox(w)[1]; strings.Contains(row, "auto") {
+		t.Errorf("boosters none: row = %q, want no auto", row)
 	}
 }
 
@@ -302,5 +330,50 @@ func TestProximityThrottleRowFollowsTheTarget(t *testing.T) {
 		if got := v.proximityEngineRow(w); !strings.HasPrefix(got, tc.prefix) {
 			t.Errorf("target %v: row = %q, want prefix %q", tc.target, got, tc.prefix)
 		}
+	}
+}
+
+// ADR 0069 decision 15: with a recovery place set, the badge counts to the
+// cutoff and reads BECO (side boosters) or MECO (core) where it reads DRY; a lone
+// stage reads as the core; recovery none keeps DRY / no badge as before.
+func TestEngineBadgeReadsBECOAndMECOWithARecoveryPlace(t *testing.T) {
+	v := NewOrbitView(launchThemeForTest())
+	// side boosters: recovery LZ, still burning, then cut
+	w := fhAtT84(t, spacecraft.ThrottleAll)
+	c := w.ActiveCraft()
+	c.Stages[0].RecoverMode, c.Stages[0].RecoverSiteID = spacecraft.RecoverLZ, 1
+	if got, want := v.buildEngineBox(w)[0], "ENGINE  ● BURN · boosters 100%"; got != want {
+		t.Errorf("recovery set, burning: title = %q, want %q (no T- until a solve has found the window)", got, want)
+	}
+	c.Stages[0].HoldReserve()
+	c.SyncFields()
+	if got, want := v.buildEngineBox(w)[0], "ENGINE  ● BURN · boosters BECO"; got != want {
+		t.Errorf("boosters cut: title = %q, want %q", got, want)
+	}
+	// recovery none: DRY as before
+	w = fhAtT84(t, spacecraft.ThrottleAll)
+	w.ActiveCraft().Stages[0].FuelMass = 0
+	w.ActiveCraft().SyncFields()
+	if got, want := v.buildEngineBox(w)[0], "ENGINE  ● BURN · boosters DRY"; got != want {
+		t.Errorf("recovery none: title = %q, want %q", got, want)
+	}
+	// a lone stage (Falcon 9's first stage): core, then MECO after the cut, even once the burn has ended
+	lone := spacecraft.NewFromStages([]spacecraft.Stage{
+		{Name: "F9-S1", DryMass: 25600, FuelMass: 200000, FuelCapacity: 411000, Thrust: 7.607e6, Isp: 282, FuelType: spacecraft.FuelTypeKerolox, RecoverMode: spacecraft.RecoverLZ, RecoverSiteID: 1},
+		{Name: "F9-S2", DryMass: 3900, FuelMass: 107500, FuelCapacity: 107500, Thrust: 934e3, Isp: 348, FuelType: spacecraft.FuelTypeKerolox},
+	})
+	w = boosterWorld(t, lone, 60)
+	if got, want := v.buildEngineBox(w)[0], "ENGINE  ● BURN · core 100%"; got != want {
+		t.Errorf("lone stage, recovery set: title = %q, want %q", got, want)
+	}
+	lone.Stages[0].HoldReserve()
+	lone.SyncFields()
+	lone.ManualBurn = nil
+	if got := v.buildEngineBox(w)[0]; !strings.HasSuffix(got, "core MECO") {
+		t.Errorf("lone stage cut and coasting: title = %q, want a trailing 'core MECO'", got)
+	}
+	lone.Stages[0].RecoverMode, lone.Stages[0].HeldKg = spacecraft.RecoverNone, 0
+	if got := v.buildEngineBox(w)[0]; strings.Contains(got, "core") {
+		t.Errorf("a lone stage with no recovery grew a badge: %q", got)
 	}
 }

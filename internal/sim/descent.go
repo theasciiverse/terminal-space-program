@@ -38,6 +38,7 @@ import (
 	"github.com/jasonfen/terminal-space-program/internal/bodies"
 	"github.com/jasonfen/terminal-space-program/internal/orbital"
 	"github.com/jasonfen/terminal-space-program/internal/physics"
+	"github.com/jasonfen/terminal-space-program/internal/render"
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
 )
 
@@ -45,10 +46,13 @@ const (
 	// DescentPredictHorizon is how far ahead the surface view looks for
 	// ground contact. Past it the forecast reports "no impact" and the
 	// corridor instruments stand down — a craft whose trajectory clears
-	// the surface for the next half hour is not on a descent, whatever
+	// the surface for the next 45 minutes is not on a descent, whatever
 	// its instantaneous radial rate says (the routine case: an eccentric
-	// parking orbit falling toward periapsis).
-	DescentPredictHorizon = 30 * time.Minute
+	// parking orbit falling toward periapsis). One horizon for every
+	// descent readout and decision (the deorbit planner, the autopilot cue
+	// and auto-warp use it too), so a readout never blanks while G has a
+	// target (fix L).
+	DescentPredictHorizon = 45 * time.Minute
 
 	// impactSubStepCap bounds the forecast's integrator sub-step in
 	// seconds. predictMaxSubStep alone (period/100, capped at 120 s) is
@@ -95,6 +99,13 @@ type ImpactPrediction struct {
 	// (Path[0]) to Point (the last element) — the raw material for the
 	// dashed arc to ground.
 	Path []orbital.Vec3
+	// GroundPath / GroundPoint are Path / Point as the GROUND will see them:
+	// each sample turned back about the spin axis by the body's rotation over
+	// its elapsed time, so they sit on today's ground (flag, pad, coast) where
+	// the vessel will actually meet it. Path / Point stay inertial for the
+	// physics callers; only the surface view draws these.
+	GroundPath  []orbital.Vec3
+	GroundPoint orbital.Vec3
 	// TimeToImpact is the flight time from now to contact.
 	TimeToImpact time.Duration
 	// SpeedMps is the SURFACE-relative speed at contact (v − ω×r via
@@ -118,6 +129,8 @@ func PredictImpact(c *spacecraft.Spacecraft, horizon time.Duration) (ImpactPredi
 	return ImpactPrediction{
 		Point:        fc.Impact,
 		Path:         fc.Path,
+		GroundPath:   fc.GroundPath,
+		GroundPoint:  fc.GroundImpact,
 		TimeToImpact: fc.TimeToImpact,
 		SpeedMps:     fc.SpeedMps,
 	}, true
@@ -135,6 +148,10 @@ type ballisticForecast struct {
 	ImpactFound  bool
 	TimeToImpact time.Duration
 	SpeedMps     float64
+	// GroundPath / GroundImpact: Path / Impact in the body-fixed frame of now
+	// (see ImpactPrediction.GroundPath).
+	GroundPath   []orbital.Vec3
+	GroundImpact orbital.Vec3
 
 	// samples parallels Path at the same cadence but carries the full
 	// (state, elapsed-seconds) pair rather than just the plotted
@@ -173,6 +190,15 @@ type ballisticSample struct {
 // always refused: a nil craft, missing primary radius/mu, a non-positive
 // horizon, or a craft state already at/under the surface.
 func forwardBallisticPath(c *spacecraft.Spacecraft, horizon time.Duration) (ballisticForecast, bool) {
+	return forwardBallisticPathSampled(c, horizon, false)
+}
+
+// forwardBallisticPathSampled is forwardBallisticPath with the sample cadence
+// a choice: dense samples every sub-step instead of every steps/impactPathSamples
+// (about 18 s over the 20 min horizon). A one-burn landing's whole fall is
+// shorter than that interval, so the coarse cadence left it one sample and no
+// cue (ADR 0069 slice 5); false is the historical cadence, bit for bit.
+func forwardBallisticPathSampled(c *spacecraft.Spacecraft, horizon time.Duration, dense bool) (ballisticForecast, bool) {
 	if c == nil {
 		return ballisticForecast{}, false
 	}
@@ -188,6 +214,18 @@ func forwardBallisticPath(c *spacecraft.Spacecraft, horizon time.Duration) (ball
 		return ballisticForecast{}, false
 	}
 	bc := c.EffectiveBallisticCoefficient()
+	// a chute worked to the light (ADR 0069 decision 8): bare drag until the
+	// canopy opens at ChuteOpenAltM, the canopy's below it
+	pathBC := func(st physics.StateVector) float64 { return bc }
+	if c.WorksChute() {
+		bare := c.BareBallisticCoefficient()
+		pathBC = func(st physics.StateVector) float64 {
+			if st.R.Norm()-radius <= ChuteOpenAltM {
+				return spacecraft.ChuteDeployedBC
+			}
+			return bare
+		}
+	}
 
 	dt := predictMaxSubStep(orbitalPeriod(state, mu))
 	if dt > impactSubStepCap {
@@ -202,28 +240,52 @@ func forwardBallisticPath(c *spacecraft.Spacecraft, horizon time.Duration) (ball
 		return ballisticForecast{}, false
 	}
 	sampleEvery := steps / impactPathSamples
-	if sampleEvery < 1 {
+	if sampleEvery < 1 || dense {
 		sampleEvery = 1
 	}
 
 	path := make([]orbital.Vec3, 0, impactPathSamples+2)
 	path = append(path, state.R)
+	ground := append(make([]orbital.Vec3, 0, impactPathSamples+2), state.R)
 	samples := make([]ballisticSample, 0, impactPathSamples+2)
 	samples = append(samples, ballisticSample{state: state, elapsedSec: 0})
-	elapsed := 0.0
-	for i := 0; i < steps; i++ {
+	elapsed, weight := 0.0, 0.0
+	air := primary.Atmosphere != nil
+	for i := 0; (!air && i < steps) || (air && elapsed < total && i < impactMaxAirSubSteps); i++ {
 		pre := state
-		state = predictStep(state, mu, dt, primary, bc)
+		h := dt
+		if air {
+			h = airSubStep(state, dt, primary)
+		}
+		stepBC := pathBC(pre)
+		tau, mid, ok := 0.0, pre, false
+		if c.WorksChute() && air {
+			tau, mid, ok = chuteOpeningWithin(pre, h, radius, func(s physics.StateVector, d float64) physics.StateVector {
+				return predictStep(s, mu, d, primary, stepBC)
+			})
+		}
+		if ok { // the canopy opens where the path crosses ChuteOpenAltM
+			state = predictStep(mid, mu, h-tau, primary, spacecraft.ChuteDeployedBC)
+		} else {
+			state = predictStep(state, mu, h, primary, stepBC)
+		}
 		if state.R.Norm() < radius {
-			hit, tau := refineSurfaceCrossing(pre, mu, dt, primary, bc, radius)
+			hit, tau := refineSurfaceCrossing(pre, mu, h, primary, stepBC, radius)
+			if dense && (elapsed > samples[len(samples)-1].elapsedSec || len(samples) < 2) { // a fall inside its first step still has a start to light from
+				// the last state above the ground: a fall shorter than one cadence still has a cue to search
+				samples = append(samples, ballisticSample{state: pre, elapsedSec: elapsed})
+			}
 			elapsed += tau
 			point := hit.R
 			if n := point.Norm(); n > 0 {
 				point = point.Scale(radius / n)
 			}
 			path = append(path, point)
+			gp := unspin(point, primary, elapsed)
 			return ballisticForecast{
 				Path:         path,
+				GroundPath:   append(ground, gp),
+				GroundImpact: gp,
 				Impact:       point,
 				ImpactFound:  true,
 				TimeToImpact: time.Duration(elapsed * float64(time.Second)),
@@ -231,13 +293,51 @@ func forwardBallisticPath(c *spacecraft.Spacecraft, horizon time.Duration) (ball
 				samples:      samples,
 			}, true
 		}
-		elapsed += dt
-		if (i+1)%sampleEvery == 0 {
+		elapsed += h
+		// weight counts steps in units of dt, so a run of full steps samples
+		// exactly every sampleEvery-th one (airless: bit for bit as before) and
+		// the short steps inside the air do not multiply the samples.
+		weight += h / dt
+		if weight >= float64(sampleEvery) {
+			weight -= float64(sampleEvery)
 			path = append(path, state.R)
+			ground = append(ground, unspin(state.R, primary, elapsed))
 			samples = append(samples, ballisticSample{state: state, elapsedSec: elapsed})
 		}
 	}
-	return ballisticForecast{Path: path, samples: samples}, true
+	return ballisticForecast{Path: path, GroundPath: ground, samples: samples}, true
+}
+
+// unspin turns an inertial primary-relative position back by the body's
+// rotation over elapsed seconds: where today's ground must be for that point to
+// be over it at elapsed. A body with no spin returns p unchanged.
+func unspin(p orbital.Vec3, b bodies.CelestialBody, elapsedSec float64) orbital.Vec3 {
+	om := render.BodySpinOmegaWorld(b)
+	mag := math.Sqrt(om.X*om.X + om.Y*om.Y + om.Z*om.Z)
+	if mag == 0 || elapsedSec == 0 {
+		return p
+	}
+	axis := orbital.Vec3{X: om.X / mag, Y: om.Y / mag, Z: om.Z / mag}
+	return orbital.Rotate(p, axis, -mag*elapsedSec)
+}
+
+// impactMaxAirSubSteps bounds the forecast's walk on a body with air, where the
+// steps inside the atmosphere are short and the count is the time asked for
+// rather than steps.
+const impactMaxAirSubSteps = 20000
+
+// airSubStep is the forecast's sub-step from state on a body with air: the
+// live integrator's own step (atmosphereMaxStepSec) once the vessel is inside
+// the atmosphere or one coarse step from it. A coarse Verlet step through the
+// air walked the stop point 1.4 km on a Mars entry (ADR 0069 slice 1).
+func airSubStep(state physics.StateVector, dt float64, primary bodies.CelestialBody) float64 {
+	if dt <= atmosphereMaxStepSec {
+		return dt
+	}
+	if state.R.Norm()-primary.RadiusMeters()-primary.Atmosphere.CutoffAltitude < state.V.Norm()*dt {
+		return atmosphereMaxStepSec
+	}
+	return dt
 }
 
 // refineSurfaceCrossing bisects surface contact inside (0, dt]: pre is
@@ -395,9 +495,15 @@ type PoweredStopPrediction struct {
 	// ElapsedSec is the flight time from the integration's start to
 	// termination.
 	ElapsedSec float64
+	// StopR is the primary-relative position where a StopStopped brake ended
+	// (ADR 0066 decision 21: the stop point a deorbit burn aims at). Zero
+	// for every other outcome.
+	StopR orbital.Vec3
 	// DVUsedMps is the Δv the rocket-equation accounting actually spent
 	// reaching termination (bounded by the stage's available Δv).
 	DVUsedMps float64
+	// FuelLeftKg is the stage propellant the integration has left at termination.
+	FuelLeftKg float64
 
 	// LandApplies (#465, G5 Q3): the landing cost below is meaningful. True
 	// for a StopStopped outcome over an airless primary (a stop that ends
@@ -506,7 +612,7 @@ func stopStepSizeSeconds(dt, fuelTimeLeftSec, speedPre, aAvail float64) float64 
 // massKg is non-positive — no fuel, no thrust). Surface-relative, not
 // inertial (issue #377 §1): the goal is zero speed OVER THE GROUND, so
 // this uses physics.AirRelativeVelocity, matching descentKinematics.
-func poweredStopAccel(r, v orbital.Vec3, mu float64, primary bodies.CelestialBody, bc, thrustN, massKg float64) orbital.Vec3 {
+func poweredStopAccel(r, v orbital.Vec3, mu float64, primary bodies.CelestialBody, bc, thrustN, massKg, pitchUp float64, trim *stopTrim) orbital.Vec3 {
 	accel := physics.Accel(r, mu).Add(physics.DragAccel(r, v, primary, bc))
 	if thrustN <= 0 || massKg <= 0 {
 		return accel
@@ -517,7 +623,37 @@ func poweredStopAccel(r, v orbital.Vec3, mu float64, primary bodies.CelestialBod
 		return accel
 	}
 	dir := vRel.Scale(-1 / n)
+	if pitchUp != 0 {
+		// the landing autopilot's pitch-up (ADR 0067): the thrust leans from
+		// retrograde toward local up by pitchUp radians, in their plane
+		up := r.Unit()
+		if perp := up.Sub(dir.Scale(up.Dot(dir))); perp.Norm() > 1e-12 {
+			dir = dir.Scale(math.Cos(pitchUp)).Add(perp.Unit().Scale(math.Sin(pitchUp)))
+		}
+	}
+	if trim != nil {
+		dir = spacecraft.ApplyTrims(dir, r, trim.spin, trim.pitchRad, trim.headingRad).Unit()
+	}
 	return accel.Add(dir.Scale(thrustN / massKg))
+}
+
+// stopTrim is the pilot's lean on the q nose hold folded into the stop forecast
+// (ADR 0067 P33): the same ApplyTrims the nose takes, so miss: reads the trimmed
+// brake. nil is no trim.
+type stopTrim struct {
+	pitchRad, headingRad float64
+	spin                 orbital.Vec3
+}
+
+// landingStopTrim is c's trims when they steer the forecast: the q hold is
+// engaged without the autopilot owning the nose and a trim is set.
+func landingStopTrim(c *spacecraft.Spacecraft) *stopTrim {
+	ap := c.Landing
+	if ap == nil || !ap.Engaged || ap.Owns() || (c.PitchTrim == 0 && c.HeadingTrim == 0) {
+		return nil
+	}
+	axis := render.BodyRotationAxisWorld(c.Primary)
+	return &stopTrim{c.PitchTrim, c.HeadingTrim, orbital.Vec3{X: axis.X, Y: axis.Y, Z: axis.Z}}
 }
 
 // bisectPoweredCrossing refines exactly when, within (0, dt], a powered
@@ -544,7 +680,7 @@ func bisectPoweredCrossing(pre physics.StateVector, dt float64, accelFn func(r, 
 	return state, hi
 }
 
-// PredictPoweredStop integrates a full-throttle, current-stage-only,
+// PredictPoweredStop integrates a reserve-throttle (1 - BrakeReserveFrac), current-stage-only,
 // surface-relative-retrograde stop burn forward from the craft's CURRENT
 // state (issue #377 §1) — physics.StepRK4 through poweredStopAccel, the
 // planner.SimulateFiniteBurn precedent for iterating a powered burn as a
@@ -564,6 +700,34 @@ func PredictPoweredStop(c *spacecraft.Spacecraft, horizon time.Duration) (Powere
 // burn from THIS point on the ballistic coast instead of right now, does
 // it still work" without a second implementation.
 func predictPoweredStopFrom(state physics.StateVector, c *spacecraft.Spacecraft, horizon time.Duration) (PoweredStopPrediction, bool) {
+	return predictPoweredStopFromAt(state, c, horizon, brakeThrottle(c))
+}
+
+// predictPoweredStopFromAt is predictPoweredStopFrom braking at a fraction of
+// full thrust (ADR 0066 decision 21 brakes at 90 %, so the pilot has throttle
+// authority left over). throttle 1 is the historical full-throttle stop.
+func predictPoweredStopFromAt(state physics.StateVector, c *spacecraft.Spacecraft, horizon time.Duration, throttle float64) (PoweredStopPrediction, bool) {
+	return predictPoweredStopFromAtPitch(state, c, horizon, throttle, 0)
+}
+
+// predictPoweredStopFromAtPitch is predictPoweredStopFromAt with the thrust
+// leaned pitchUp radians from retrograde toward local up: the landing
+// autopilot's second knob beside the throttle (ADR 0067). 0 is the plain stop.
+func predictPoweredStopFromAtPitch(state physics.StateVector, c *spacecraft.Spacecraft, horizon time.Duration, throttle, pitchUp float64) (PoweredStopPrediction, bool) {
+	return predictPoweredStopTraced(state, c, horizon, throttle, pitchUp, nil, nil)
+}
+
+// stopSample is one point of the powered stop's path: the inertial position
+// and the seconds since the integration began.
+type stopSample struct {
+	R orbital.Vec3
+	T float64
+}
+
+// predictPoweredStopTraced is predictPoweredStopFromAtPitch that also appends
+// the integrator's path to trace when it is non-nil (the landing view draws
+// it, ADR 0067 decision 8). A nil trace is the plain forecast, bit for bit.
+func predictPoweredStopTraced(state physics.StateVector, c *spacecraft.Spacecraft, horizon time.Duration, throttle, pitchUp float64, trim *stopTrim, trace *[]stopSample) (PoweredStopPrediction, bool) {
 	if c == nil {
 		return PoweredStopPrediction{}, false
 	}
@@ -578,7 +742,10 @@ func predictPoweredStopFrom(state physics.StateVector, c *spacecraft.Spacecraft,
 		return PoweredStopPrediction{}, false
 	}
 	bc := c.EffectiveBallisticCoefficient()
-	thrustFull := c.Thrust
+	if c.WorksChute() {
+		bc = c.BareBallisticCoefficient() // the autopilot cuts the chute at the light
+	}
+	thrustFull := c.Thrust * throttle
 	ispSec := c.Isp
 	massKg := c.TotalMass()
 	fuelKg := c.ActiveStageFuel()
@@ -596,6 +763,10 @@ func predictPoweredStopFrom(state physics.StateVector, c *spacecraft.Spacecraft,
 	}
 	mdot := thrustFull / (ispSec * stdGravityMps2)
 	startMassKg, startFuelKg := massKg, fuelKg
+	// ADR 0070: mass flow is fixed, thrust follows the air the burn is in.
+	// Read the engine at each step's altitude, so a stop that ends at the
+	// ground is forecast with the ground's thrust, not the vacuum's.
+	engine := c.EngineCurve()
 
 	dt := stopSubStepSeconds
 	steps := int(math.Ceil(total / dt))
@@ -611,14 +782,20 @@ func predictPoweredStopFrom(state physics.StateVector, c *spacecraft.Spacecraft,
 	var impactSpeed float64
 	elapsed := 0.0
 	dvUsed := 0.0
+	if trace != nil {
+		*trace = append(*trace, stopSample{state.R, 0})
+	}
 
 	for i := 0; i < steps; i++ {
+		if tAt, _ := engine(physics.PressureRatio(primary, state.R.Norm()-radius)); tAt > 0 {
+			thrustFull = tAt * throttle
+		}
 		speedPre := physics.AirRelativeVelocity(state.R, state.V, primary).Norm()
 		aAvail := thrustFull / massKg
 		stepDt := stopStepSizeSeconds(dt, fuelKg/mdot, speedPre, aAvail)
 		massSnap := massKg
 		accelFn := func(r, v orbital.Vec3, _ float64) orbital.Vec3 {
-			return poweredStopAccel(r, v, mu, primary, bc, thrustFull, massSnap)
+			return poweredStopAccel(r, v, mu, primary, bc, thrustFull, massSnap, pitchUp, trim)
 		}
 		pre := state
 		state = physics.StepRK4(state, stepDt, accelFn, 0)
@@ -630,6 +807,9 @@ func predictPoweredStopFrom(state physics.StateVector, c *spacecraft.Spacecraft,
 		fuelKg -= burned
 		massKg -= burned
 		dvUsed += (thrustFull / massSnap) * stepDt
+		if trace != nil {
+			*trace = append(*trace, stopSample{state.R, elapsed})
+		}
 
 		if !crossedGround && state.R.Norm() < radius {
 			crossedGround = true
@@ -652,8 +832,10 @@ func predictPoweredStopFrom(state physics.StateVector, c *spacecraft.Spacecraft,
 				Outcome:        outcome,
 				MarginM:        stopState.R.Norm() - radius,
 				ImpactSpeedMps: impactSpeed,
+				StopR:          stopState.R,
 				ElapsedSec:     elapsed - stepDt + tau,
 				DVUsedMps:      dvUsed,
+				FuelLeftKg:     fuelKg,
 			}
 			if outcome == StopStopped && primary.Atmosphere == nil {
 				res.LandApplies = true
@@ -697,6 +879,9 @@ func predictPoweredStopFrom(state physics.StateVector, c *spacecraft.Spacecraft,
 type BurnAtCue struct {
 	AltitudeM float64
 	InSec     float64
+	// State is the coast state at the cue (the stop-point forecast starts
+	// there; ADR 0066 decision 21).
+	State physics.StateVector
 }
 
 // burnAtRefineIters bounds PredictBurnAt's continuous refinement once
@@ -706,7 +891,7 @@ type BurnAtCue struct {
 // "use those samples as candidate start states instead of
 // re-propagating" (issue #377 §2) — and spends one more
 // predictPoweredStopFrom call testing it.
-const burnAtRefineIters = 3
+const burnAtRefineIters = deorbitRefineIters // the HUD cue must agree with the N plan's light (ADR 0067 S1)
 
 // lerpBallisticSample linearly interpolates between two adjacent
 // ballistic samples. Not a re-propagation: over one sample interval
@@ -740,13 +925,35 @@ func lerpBallisticSample(a, b ballisticSample, frac float64) ballisticSample {
 // Margin.State (CAN'T STOP) already carries that alarm, and a "burn at:
 // Xs ago" row would only muddy it.
 func PredictBurnAt(c *spacecraft.Spacecraft, horizon time.Duration) (BurnAtCue, bool) {
+	cue, _, ok := burnAtCue(c, horizon, brakeThrottle(c), burnAtRefineIters)
+	return cue, ok
+}
+
+// PredictPoweredStopAtCue is the stop forecast of the brake lit at cue, the
+// latest safe light: what ADR 0069 decision 3 has stop: read while that cue is
+// still ahead on a body with air, where lit-now can read can't-stop for a
+// whole entry coast that a later light stops.
+func PredictPoweredStopAtCue(c *spacecraft.Spacecraft, cue BurnAtCue, horizon time.Duration) (PoweredStopPrediction, bool) {
 	if c == nil {
-		return BurnAtCue{}, false
+		return PoweredStopPrediction{}, false
 	}
-	fc, ok := forwardBallisticPath(c, horizon)
-	if !ok || len(fc.samples) < 2 {
-		return BurnAtCue{}, false
+	return predictPoweredStopFrom(cue.State, c, horizon-time.Duration(cue.InSec*float64(time.Second)))
+}
+
+// burnAtCue is PredictBurnAt for a brake at a fraction of full thrust, with a
+// caller-chosen number of refinement rounds (the deorbit solver wants the cue
+// to a fraction of a second; the HUD cue is happy with three). impactFound
+// says whether the coast met the ground inside the horizon: without it the
+// cue is only "the end of the sample", not a descent.
+func burnAtCue(c *spacecraft.Spacecraft, horizon time.Duration, throttle float64, refineIters int) (cue BurnAtCue, impactFound, ok bool) {
+	if c == nil {
+		return BurnAtCue{}, false, false
 	}
+	fc, setupOK := forwardBallisticPathSampled(c, horizon, oneBurn(c))
+	if !setupOK || len(fc.samples) < 2 {
+		return BurnAtCue{}, false, false
+	}
+	impactFound = fc.ImpactFound
 	radius := c.Primary.RadiusMeters()
 
 	safeAt := func(s ballisticSample) bool {
@@ -754,34 +961,59 @@ func PredictBurnAt(c *spacecraft.Spacecraft, horizon time.Duration) (BurnAtCue, 
 		if remaining <= 0 {
 			return false
 		}
-		pred, ok := predictPoweredStopFrom(s.state, c, remaining)
+		pred, ok := predictPoweredStopFromAt(s.state, c, remaining, throttle)
 		return ok && pred.Outcome == StopStopped && pred.MarginM >= 0
 	}
 
-	if !safeAt(fc.samples[0]) {
-		return BurnAtCue{}, false
-	}
-
 	loIdx, hiIdx := 0, len(fc.samples)-1
+	air := c.Primary.Atmosphere != nil && impactFound
+	safe0 := safeAt(fc.samples[0])
+	// An airless body: earlier is always safer, so a light at the top of the
+	// coast that cannot stop means nothing later can.
+	if !safe0 && !air {
+		return BurnAtCue{}, impactFound, false
+	}
 	if safeAt(fc.samples[hiIdx]) {
 		// Even the very end of the sampled coast is still stoppable (a
 		// shallow / slow descent) — best effort: the latest candidate we
 		// actually have.
 		last := fc.samples[hiIdx]
-		return BurnAtCue{AltitudeM: last.state.R.Norm() - radius, InSec: last.elapsedSec}, true
+		return BurnAtCue{AltitudeM: last.state.R.Norm() - radius, InSec: last.elapsedSec, State: last.state}, impactFound, true
 	}
-	for hiIdx-loIdx > 1 {
-		mid := (loIdx + hiIdx) / 2
-		if safeAt(fc.samples[mid]) {
-			loIdx = mid
-		} else {
-			hiIdx = mid
+	if air {
+		// With air, later is safer (the air does the braking), but a weak brake
+		// (three engines) runs dry in the thick middle of the coast, so the safe
+		// set is not contiguous and a bisection from a safe first sample can
+		// converge on the fuel-limited edge 100+ km up. The light is the LAST safe
+		// sample (ADR 0069 decision 2, ADR 0071).
+		for loIdx = hiIdx - 1; loIdx > 0 && !safeAt(fc.samples[loIdx]); loIdx-- {
+		}
+		if loIdx == 0 && !safe0 {
+			return BurnAtCue{}, impactFound, false
+		}
+	} else {
+		for hiIdx-loIdx > 1 {
+			mid := (loIdx + hiIdx) / 2
+			if safeAt(fc.samples[mid]) {
+				loIdx = mid
+			} else {
+				hiIdx = mid
+			}
 		}
 	}
+	hiIdx = loIdx + 1
 
 	lo, hi := fc.samples[loIdx], fc.samples[hiIdx]
 	loFrac, hiFrac := 0.0, 1.0
-	for i := 0; i < burnAtRefineIters; i++ {
+	// The cue quantum is bracket/2^iters; at the burn's ~1.6 km/s a coarse one
+	// steps the stop point tens of metres (miss: jumped 85 m), so refine until
+	// it is under CueQuantumS, never fewer rounds than the caller asked for.
+	if span := hi.elapsedSec - lo.elapsedSec; span > CueQuantumS {
+		if n := int(math.Ceil(math.Log2(span / CueQuantumS))); n > refineIters {
+			refineIters = n
+		}
+	}
+	for i := 0; i < refineIters; i++ {
 		mid := (loFrac + hiFrac) / 2
 		if safeAt(lerpBallisticSample(lo, hi, mid)) {
 			loFrac = mid
@@ -790,7 +1022,7 @@ func PredictBurnAt(c *spacecraft.Spacecraft, horizon time.Duration) (BurnAtCue, 
 		}
 	}
 	best := lerpBallisticSample(lo, hi, loFrac)
-	return BurnAtCue{AltitudeM: best.state.R.Norm() - radius, InSec: best.elapsedSec}, true
+	return BurnAtCue{AltitudeM: best.state.R.Norm() - radius, InSec: best.elapsedSec, State: best.state}, impactFound, true
 }
 
 // marginTightAltitudeFrac is the fraction of CURRENT altitude below
@@ -1064,4 +1296,82 @@ func landDVMps(g, h, a float64) float64 {
 		return math.Inf(1)
 	}
 	return math.Sqrt(2*g*h) * math.Sqrt(a/(a-g))
+}
+
+// oneBurnFuelLeft is the propellant a one-burn landing law (apOneBurn) leaves at
+// the ground when it lights from start and pulls onto aim (the point the plan
+// puts on the site). The law itself is flown: thrust = gravity's share up plus
+// the deceleration that spends the path exactly, capped at the landing throttle,
+// plus the sideways pull. The constant-throttle brake the stop point uses stops
+// in the fewest seconds; the law eases off as the fall slows, pays a long tail at
+// about 1 g and a pull of up to 25 degrees off retro, which cost the 1-2 t the
+// brake forecast never saw. ok=false when the tank runs dry before the ground.
+func oneBurnFuelLeft(start physics.StateVector, c *spacecraft.Spacecraft, aim orbital.Vec3) (left float64, ok bool) {
+	_, _, left, ok = oneBurnRun(start, c, &aim)
+	return left, ok
+}
+
+func oneBurnRun(start physics.StateVector, c *spacecraft.Spacecraft, aim *orbital.Vec3) (contact orbital.Vec3, elapsed, left float64, ok bool) {
+	primary := c.Primary
+	radius, mu := primary.RadiusMeters(), primary.GravitationalParameter()
+	bc := c.EffectiveBallisticCoefficient()
+	if c.WorksChute() {
+		bc = c.BareBallisticCoefficient()
+	}
+	engine := c.EngineCurve()
+	tVac, iVac := engine(0)
+	if radius <= 0 || tVac <= 0 || iVac <= 0 {
+		return orbital.Vec3{}, 0, 0, false
+	}
+	mdotFull := tVac / (iVac * stdGravityMps2)
+	capThr := c.LandingThrottle()
+	mass, fuel := c.TotalMass(), c.ActiveStageFuel()
+	const dt = 0.25
+	st := start
+	for i := 0; i < 8000 && fuel > 0; i++ {
+		alt := st.R.Norm() - radius
+		if alt <= 0.05 {
+			return st.R, float64(i) * dt, fuel, true
+		}
+		up := st.R.Unit()
+		vRel := physics.AirRelativeVelocity(st.R, st.V, primary)
+		v, vz := vRel.Norm(), vRel.Dot(up)
+		g := mu / (st.R.Norm() * st.R.Norm())
+		tAir, _ := engine(physics.PressureRatio(primary, alt))
+		tv := up.Scale(g)
+		tgo := 1.0
+		if v > OneBurnContactMps && vz < 0 {
+			s := alt * v / -vz
+			tv = tv.Add(vRel.Scale(-1 / v).Scale((v*v - OneBurnContactMps*OneBurnContactMps) / (2 * s)))
+			tgo = math.Max(s/((v+OneBurnContactMps)/2), 1)
+		} else if vz > -OneBurnContactMps {
+			tv = up.Scale(math.Max(g-OneBurnLetDownGain*(OneBurnContactMps+vz), 0))
+		}
+		lat := vRel.Sub(up.Scale(vz)).Scale(-3 / tgo)
+		if aim != nil && tgo > 3 && fuel >= 1.5*tgo*mass*g/(iVac*stdGravityMps2) {
+			e := aim.Unit().Scale(radius).Sub(st.R)
+			lat = lat.Add(e.Sub(up.Scale(e.Dot(up))).Scale(6 / (tgo * tgo)))
+		}
+		if lim := tv.Norm() * math.Tan(apMaxTiltRad); lat.Norm() > lim {
+			lat = lat.Unit().Scale(lim)
+		}
+		tv = tv.Add(lat)
+		thr := 0.0
+		if tAir > 0 {
+			thr = math.Min(tv.Norm()*mass/tAir, capThr)
+		}
+		var dir orbital.Vec3
+		if tv.Norm() > 0 {
+			dir = tv.Unit()
+		}
+		m := mass
+		accel := func(r, vel orbital.Vec3, _ float64) orbital.Vec3 {
+			return physics.Accel(r, mu).Add(physics.DragAccel(r, vel, primary, bc)).Add(dir.Scale(thr * tAir / m))
+		}
+		st = physics.StepRK4(st, dt, accel, 0)
+		burn := math.Min(thr*mdotFull*dt, fuel)
+		fuel -= burn
+		mass -= burn
+	}
+	return orbital.Vec3{}, 0, 0, false
 }

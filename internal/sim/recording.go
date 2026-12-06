@@ -1,5 +1,7 @@
-// Package sim: the Flight Recording hooks (ADR 0062). Rows go to the Active
-// Vessel's file only, written as things happen. Every entry point is nil-safe:
+// Package sim: the Flight Recording hooks (ADR 0062). Pilot inputs go to the
+// Active Vessel's file; things that happen to a vessel (burns, autopilot,
+// touchdown, SOI, stage, dock) go to that vessel's own file whether or not it
+// is Active (fix K), written as they happen. Every entry point is nil-safe:
 // with World.Recording == nil nothing is read or written.
 package sim
 
@@ -10,13 +12,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jasonfen/terminal-space-program/internal/missions"
 	"github.com/jasonfen/terminal-space-program/internal/orbital"
+	"github.com/jasonfen/terminal-space-program/internal/planner"
 	"github.com/jasonfen/terminal-space-program/internal/recorder"
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
+	"github.com/jasonfen/terminal-space-program/internal/tui/readout"
 )
 
 const (
@@ -35,6 +40,8 @@ type recState struct {
 	hold     string        // the hold last on file ("" = not yet seen)
 	warp     int           // Clock.WarpIdx+1 last on file (0 = not yet seen)
 	chute    string        // chute state last on file ("" = not yet seen)
+	nav      string        // nav frame last on file ("" = not yet seen)
+	ap       string        // autopilot state last on file ("" = not yet seen)
 }
 
 // OpenActiveRecording closes any open recording and opens the Active Vessel's
@@ -46,6 +53,29 @@ func (w *World) OpenActiveRecording() error {
 	if w.RecordingsDir == "" || c == nil || w.Clock == nil {
 		return nil
 	}
+	r, st, err := w.openRecordingFor(c)
+	if err != nil {
+		return err
+	}
+	w.Recording, w.rec = r, st
+	w.recMark(c)
+	return nil
+}
+
+// recMark writes the session marker into c's file the first time it is seen.
+func (w *World) recMark(c *spacecraft.Spacecraft) {
+	if w.recMarker == "" || w.recMarked[c.ID] {
+		return
+	}
+	if w.recMarked == nil {
+		w.recMarked = map[uint64]bool{}
+	}
+	w.recMarked[c.ID] = true
+	w.recordRowFor(c, w.recMarker)
+}
+
+// openRecordingFor opens c's file and returns it with its fresh bookkeeping.
+func (w *World) openRecordingFor(c *spacecraft.Spacecraft) (*recorder.Recording, recState, error) {
 	// A staged vessel is renamed mid-flight; its file keeps the name it was
 	// created under, so look the ID up before minting a new slug.
 	prefix := fmt.Sprintf("%04d-", c.ID)
@@ -64,25 +94,67 @@ func (w *World) OpenActiveRecording() error {
 	r, err := recorder.Open(path, h, w.RecordingWindowDays, time.Now, w.Clock.SimTime)
 	if err != nil {
 		w.noteRecordingError(err)
-		return err
+		return nil, recState{}, err
 	}
 	// A vessel that lifted off while another was Active was stamped without a
 	// recordLiftoff; its header still says "no liftoff on record" (#817).
-	if h.LiftoffKnown && !r.T0().Equal(h.Liftoff) {
-		if err := r.SetLiftoff(h.Liftoff); err != nil {
-			w.noteRecordingError(err)
-		}
+	w.syncLiftoffHeader(c, r)
+	return r, recState{vesselID: c.ID, t0: r.T0(), hold: w.holdText(c), warp: w.Clock.WarpIdx + 1, chute: strings.ToLower(c.ChuteState.String()),
+		nav: w.NavMode.Tag(), ap: w.apLabel(c)}, nil
+}
+
+func (w *World) syncLiftoffHeader(c *spacecraft.Spacecraft, r *recorder.Recording) {
+	if !c.LiftoffSimTime.IsZero() && !r.T0().Equal(c.LiftoffSimTime) {
+		w.noteRecordingError(r.SetLiftoff(c.LiftoffSimTime))
 	}
-	w.Recording = r
-	w.rec = recState{vesselID: c.ID, t0: r.T0(), hold: w.holdText(c), warp: w.Clock.WarpIdx + 1, chute: strings.ToLower(c.ChuteState.String())}
-	if w.recMarker != "" && !w.recMarked[c.ID] {
-		if w.recMarked == nil {
-			w.recMarked = map[uint64]bool{}
-		}
-		w.recMarked[c.ID] = true
-		w.recordRow(w.recMarker)
+}
+
+// recSlot is a background vessel's open file and bookkeeping (fix K: events
+// that happen to a vessel are written whether or not it is the Active Vessel).
+type recSlot struct {
+	r  *recorder.Recording
+	st recState
+}
+
+// recSlotGet is c's open file and state, nil when c has none open. It never
+// opens a file.
+func (w *World) recSlotGet(c *spacecraft.Spacecraft) (*recorder.Recording, *recState) {
+	if c == nil || w.Clock == nil {
+		return nil, nil
 	}
-	return nil
+	if c == w.ActiveCraft() {
+		if w.Recording == nil {
+			return nil, nil
+		}
+		return w.Recording, &w.rec
+	}
+	if s := w.recBg[c.ID]; s != nil {
+		return s.r, &s.st
+	}
+	return nil, nil
+}
+
+// recSlotFor is recSlotGet, opening a controllable background vessel's file on
+// its first event. Debris (not Controllable) never gets one. Multiplayer
+// ghosts are not in Crafts, so they never reach here.
+func (w *World) recSlotFor(c *spacecraft.Spacecraft) (*recorder.Recording, *recState) {
+	if r, st := w.recSlotGet(c); r != nil || c == nil || w.Clock == nil {
+		return r, st
+	}
+	if c == w.ActiveCraft() || w.Recording == nil || w.RecordingsDir == "" || !c.Controllable {
+		return nil, nil
+	}
+	r, st, err := w.openRecordingFor(c)
+	if err != nil {
+		return nil, nil
+	}
+	if w.recBg == nil {
+		w.recBg = map[uint64]*recSlot{}
+	}
+	s := &recSlot{r, st}
+	w.recBg[c.ID] = s
+	w.recMark(c)
+	return s.r, &s.st
 }
 
 // NoteRecordingError records the first recording failure (a full disk, a
@@ -158,6 +230,10 @@ func RemoveAbandonedGameFolder(dir, folder string) {
 
 // CloseRecording closes the open file, if any.
 func (w *World) CloseRecording() {
+	for id, s := range w.recBg {
+		_ = s.r.Close()
+		delete(w.recBg, id)
+	}
 	if w.Recording != nil {
 		_ = w.Recording.Close()
 		w.Recording = nil
@@ -171,9 +247,16 @@ func lonStr(d float64) string {
 	return fmt.Sprintf("%.1f%s", math.Abs(d), map[bool]string{true: "E", false: "W"}[d >= 0])
 }
 
-// recFor is the guard every hook goes through: the row's vessel must be the
-// Active Vessel and a recording must be open.
+// recFor is the guard for things that happen to a vessel (burns, autopilot,
+// touchdown, SOI): any controllable vessel in the slate gets the row once
+// recording is on. recActive is the guard for pilot inputs, which only the
+// Active Vessel receives.
 func (w *World) recFor(c *spacecraft.Spacecraft) bool {
+	r, _ := w.recSlotFor(c)
+	return r != nil
+}
+
+func (w *World) recActive(c *spacecraft.Spacecraft) bool {
 	return w.Recording != nil && w.Clock != nil && c != nil && c == w.ActiveCraft()
 }
 
@@ -184,15 +267,19 @@ func (w *World) recTPlus(c *spacecraft.Spacecraft, sim time.Time) (time.Duration
 	if c.OnPad {
 		return 0, false
 	}
-	if w.rec.t0.IsZero() {
-		w.rec.t0 = sim
+	st := &w.rec
+	if _, s := w.recSlotGet(c); s != nil {
+		st = s
 	}
-	return sim.Sub(w.rec.t0), true
+	if st.t0.IsZero() {
+		st.t0 = sim
+	}
+	return sim.Sub(st.t0), true
 }
 
 // holdText is the GUIDANCE box's hold cell: name and frame tag.
 func (w *World) holdText(c *spacecraft.Spacecraft) string {
-	name, frame := w.AttitudeHoldParts(c.AttitudeMode)
+	name, frame := w.attitudeHoldPartsFor(c, c.AttitudeMode)
 	return fmt.Sprintf("%s (%s)", name, frame.Tag())
 }
 
@@ -219,14 +306,81 @@ func (w *World) rowFor(c *spacecraft.Spacecraft, event string) recorder.Row {
 	// thr reads thrust, not the lever: 0 unless the engine is firing.
 	thr := 0.0
 	if c.ActiveBurn != nil || c.ManualBurn != nil {
-		thr = c.Throttle * 100
+		thr = c.EffectiveThrottle() * 100
 	}
-	return recorder.Row{
+	row := recorder.Row{
 		Sim: sim, TPlus: tp, TPlusKnown: known,
 		AltM: c.Altitude(), SpdMS: c.State.V.Norm(), MassKg: c.TotalMass(), ThrottlePct: thr,
 		Stages: len(c.Stages), SOI: c.Primary.EnglishName, Hold: w.holdText(c),
 		PitchTrimDeg: c.PitchTrim * 180 / math.Pi, HeadTrimDeg: c.HeadingTrim * 180 / math.Pi,
 		ApoM: apo, PeriM: peri, ApsidesOK: ok, Event: event,
+	}
+	w.recordTarget(c, &row)
+	return row
+}
+
+// recordCloseHorizonSec is the closest-approach search, the TARGET box's 4 h.
+const recordCloseHorizonSec = 4 * 3600.0
+
+// recordTarget fills the row's target columns from the readings the TARGET
+// box shows, for a vessel target on c's primary (2026-11-03: a lunar
+// rendezvous had to be rebuilt from an autosave because the file said nothing
+// about the CSM). Landed, only range and relative speed are read.
+func (w *World) recordTarget(c *spacecraft.Spacecraft, row *recorder.Row) {
+	if c != w.ActiveCraft() {
+		// A vessel nobody is flying keeps its own site aim (apTarget), so a
+		// background touchdown still reads its range from the flag. The flag is
+		// on c's own primary, so close/tca/Δincl come from the same reading the
+		// active vessel's rows use; lead stays - (a site has no lead angle, as
+		// for the active vessel).
+		if lat, lon, name, ok := w.apTarget(c); ok {
+			rT, vT := surfacePointState(c.Primary, lat, lon, w.Clock.SimTime)
+			row.Target, row.RangeM, row.RelMS = name, rT.Sub(c.State.R).Norm(), vT.Sub(c.State.V).Norm()
+			recordApproach(c, rT, vT, true, row)
+		}
+		return
+	}
+	rT, vT, ok := w.TargetStateRelativeToActivePrimary()
+	if !ok {
+		return
+	}
+	row.Target = w.TargetName()
+	row.RangeM = rT.Sub(c.State.R).Norm()
+	row.RelMS = vT.Sub(c.State.V).Norm()
+	recordApproach(c, rT, vT, w.TargetSharesActivePrimary(), row)
+	if !c.Landed {
+		if lead, ok := w.TargetLeadAngleDeg(); ok {
+			row.LeadDeg = lead
+		}
+	}
+}
+
+// recordApproach fills close/tca/Δincl for a target state (rT, vT) relative to
+// c's primary, as the TARGET box reads them. Landed, they stay NaN.
+func recordApproach(c *spacecraft.Spacecraft, rT, vT orbital.Vec3, sharesPrimary bool, row *recorder.Row) {
+	row.CloseM, row.DInclDeg, row.LeadDeg = math.NaN(), math.NaN(), math.NaN()
+	if c.Landed {
+		return
+	}
+	// The search flies both on c's primary, so it runs only for a target sharing it.
+	if sharesPrimary {
+		mu := c.Primary.GravitationalParameter()
+		tca, d, _, err := planner.NextClosestApproach(orbital.Vec3State{R: c.State.R, V: c.State.V},
+			orbital.Vec3State{R: rT, V: vT}, c.Primary, mu, recordCloseHorizonSec)
+		switch {
+		case err != nil:
+		case planner.ApproachBeyond(tca, recordCloseHorizonSec):
+			row.TCA = time.Duration(recordCloseHorizonSec * float64(time.Second)) // close stays NaN: tca reads >4:00:00
+		default:
+			row.CloseM, row.TCA = d, time.Duration(tca*float64(time.Second))
+		}
+		if n, ok := targetPlaneNormalRelativeTo(c.Primary, rT, vT); ok {
+			h := c.State.R.Cross(c.State.V)
+			if hn, nn := h.Norm(), n.Norm(); hn > 0 && nn > 0 {
+				a := math.Acos(math.Max(-1, math.Min(1, h.Dot(n)/(hn*nn)))) * 180 / math.Pi
+				row.DInclDeg = math.Min(a, 180-a) // the TARGET box's Δincl
+			}
+		}
 	}
 }
 
@@ -234,7 +388,8 @@ func (w *World) rowFor(c *spacecraft.Spacecraft, event string) recorder.Row {
 func (w *World) recordRowFor(c *spacecraft.Spacecraft, event string) {
 	if w.recFor(c) {
 		w.recordHoldChange(c)
-		w.noteRecordingError(w.Recording.Write(w.rowFor(c, event)))
+		r, _ := w.recSlotGet(c)
+		w.noteRecordingError(r.Write(w.rowFor(c, event)))
 	}
 }
 
@@ -242,16 +397,24 @@ func (w *World) recordRowFor(c *spacecraft.Spacecraft, event string) {
 // label differs from the last one on file, whatever changed it (key, nav-mode
 // remap, dangling-port reset, undock). Called before every row and each tick.
 func (w *World) recordHoldChange(c *spacecraft.Spacecraft) {
-	w.recordWarpChange(c)
-	w.recordChuteChange(c)
-	h := w.holdText(c)
-	if h == w.rec.hold {
+	r, st := w.recSlotGet(c)
+	if r == nil {
 		return
 	}
-	seen := w.rec.hold != ""
-	w.rec.hold = h
+	if c == w.ActiveCraft() { // the clock and the nav frame are the pilot's, not the vessel's
+		w.recordWarpChange(c)
+		w.recordNavChange(c)
+	}
+	w.recordChuteChange(c, r, st)
+	w.recordAutopilotChange(c, r, st)
+	h := w.holdText(c)
+	if h == st.hold {
+		return
+	}
+	seen := st.hold != ""
+	st.hold = h
 	if seen {
-		w.noteRecordingError(w.Recording.Write(w.rowFor(c, "hold: "+h)))
+		w.noteRecordingError(r.Write(w.rowFor(c, "hold: "+h)))
 	}
 }
 
@@ -273,15 +436,15 @@ func (w *World) recordWarpChange(c *spacecraft.Spacecraft) {
 // recordChuteChange writes `chute: armed` / `chute: deployed` when the chute
 // state differs from the last one on file. Arming is a key in the tui and
 // deploying happens mid-integration, so both are caught here, once a tick.
-func (w *World) recordChuteChange(c *spacecraft.Spacecraft) {
+func (w *World) recordChuteChange(c *spacecraft.Spacecraft, r *recorder.Recording, rs *recState) {
 	st := strings.ToLower(c.ChuteState.String())
-	if st == w.rec.chute {
+	if st == rs.chute {
 		return
 	}
-	seen := w.rec.chute != ""
-	w.rec.chute = st
+	seen := rs.chute != ""
+	rs.chute = st
 	if seen && c.ChuteState != spacecraft.ChuteStowed {
-		w.noteRecordingError(w.Recording.Write(w.rowFor(c, "chute: "+st)))
+		w.noteRecordingError(r.Write(w.rowFor(c, "chute: "+st)))
 	}
 }
 
@@ -296,10 +459,13 @@ func (w *World) recordRow(event string) { w.recordRowFor(w.ActiveCraft(), event)
 // recordSample is the tick hook: a numbers row every second while the Active
 // Vessel thrusts, every 60 s otherwise, never more than one per recWallCap ticks.
 func (w *World) recordSample(simDelta time.Duration) {
+	w.recordBackgroundSamples(simDelta)
 	c := w.ActiveCraft()
-	if !w.recFor(c) {
+	if !w.recActive(c) {
+		w.recPending = nil
 		return
 	}
+	w.flushPendingRows()
 	w.recordHoldChange(c)
 	w.rec.accrued += simDelta
 	w.rec.ticks++
@@ -310,6 +476,33 @@ func (w *World) recordSample(simDelta time.Duration) {
 	if w.rec.accrued >= n && w.rec.ticks >= recWallCap {
 		w.rec.accrued, w.rec.ticks = 0, 0
 		w.recordRow("")
+	}
+}
+
+// recordBackgroundSamples is the tick hook for vessels that are not Active and
+// already have a file: hold/autopilot/chute changes write their rows, and a
+// vessel under power (a burn, a landing) gets numbers rows at the burn cadence
+// (1 s, 20-tick wall cap), same as the Active Vessel. A coasting background
+// vessel writes no periodic rows; only events.
+func (w *World) recordBackgroundSamples(simDelta time.Duration) {
+	for id, s := range w.recBg {
+		c, _, ok := w.craftByID(id)
+		if !ok {
+			_ = s.r.Close()
+			delete(w.recBg, id)
+			continue
+		}
+		w.recordHoldChange(c)
+		if c.ActiveBurn == nil && c.ManualBurn == nil {
+			s.st.accrued, s.st.ticks = 0, 0
+			continue
+		}
+		s.st.accrued += simDelta
+		s.st.ticks++
+		if s.st.accrued >= recBurnSample && s.st.ticks >= recWallCap {
+			s.st.accrued, s.st.ticks = 0, 0
+			w.recordRowFor(c, "")
+		}
 	}
 }
 
@@ -327,7 +520,7 @@ func orbitText(c *spacecraft.Spacecraft) string {
 // lifecycle rows carry the vessel names.
 func (w *World) recordAction(a missions.Action) {
 	c := w.ActiveCraft()
-	if !w.recFor(c) {
+	if !w.recActive(c) {
 		return
 	}
 	text := string(a)
@@ -350,6 +543,13 @@ func (w *World) recordAction(a missions.Action) {
 		}
 	case missions.ActionCycleTarget, missions.ActionClearTarget:
 		detail = w.TargetName()
+	case missions.ActionThrottleUp, missions.ActionThrottleDown:
+		detail = fmt.Sprintf("%d%%", int(math.Round(c.EffectiveThrottle()*100)))
+	case missions.ActionToggleBurn:
+		detail = "cut"
+		if c.ManualBurn != nil {
+			detail = "lit"
+		}
 	}
 	if detail != "" {
 		text += ": " + detail
@@ -382,8 +582,43 @@ func (w *World) recordLiftoff(c *spacecraft.Spacecraft) {
 	if !w.recFor(c) {
 		return
 	}
-	w.noteRecordingError(w.Recording.SetLiftoff(c.LiftoffSimTime))
+	r, _ := w.recSlotGet(c)
+	w.noteRecordingError(r.SetLiftoff(c.LiftoffSimTime))
 	w.recordRowFor(c, "liftoff")
+}
+
+// LandingEngineTotal is the engines a Falcon stage's landing throttle counts of
+// (ThreeEngineLandingThrottle is 3 of them). shortcut: one total for the catalog, a
+// stage with another count needs the count on Stage.
+const LandingEngineTotal = 9
+
+// LandingEngines is how many engines the vessel's landing burn lights, and of how
+// many, while the landing autopilot flies the burn. ok is false on a vessel whose
+// landing throttle is not a whole count of engines (a Moon lander, a capsule) and
+// outside the burn.
+func LandingEngines(c *spacecraft.Spacecraft) (lit, total int, ok bool) {
+	if c == nil || c.Landing == nil || !c.Landing.Engaged || c.Landing.Nose || c.Landing.Phase == spacecraft.PhaseCoast {
+		return 0, 0, false
+	}
+	x := c.LandingThrottle() * LandingEngineTotal
+	lit = int(math.Round(x))
+	if lit < 1 || lit >= LandingEngineTotal || math.Abs(x-float64(lit)) > 1e-6 {
+		return 0, 0, false
+	}
+	return lit, LandingEngineTotal, true
+}
+
+// recordLandingBurn writes the landing burn's engine count at the brake's light.
+func (w *World) recordLandingBurn(c *spacecraft.Spacecraft) {
+	lit, _, ok := LandingEngines(c)
+	if !ok {
+		return
+	}
+	word := "engines"
+	if lit == 1 {
+		word = "engine"
+	}
+	w.recordRowFor(c, fmt.Sprintf("landing burn: %d %s", lit, word))
 }
 
 // recordBurnComplete writes the burn-complete row before the ActiveBurn is cleared.
@@ -402,10 +637,14 @@ func (w *World) recordBurnComplete(c *spacecraft.Spacecraft) {
 // recordBurnStalled writes the fuel-out row once per burn.
 func (w *World) recordBurnStalled(c *spacecraft.Spacecraft) {
 	ab := c.ActiveBurn
-	if !w.recFor(c) || ab == nil || w.rec.stalled == ab {
+	if !w.recFor(c) || ab == nil {
 		return
 	}
-	w.rec.stalled = ab
+	_, st := w.recSlotGet(c)
+	if st.stalled == ab {
+		return
+	}
+	st.stalled = ab
 	w.recordRowFor(c, fmt.Sprintf("burn stalled: fuel out, %s of %s m/s", recorder.Grouped(ab.PlannedDV-ab.DVRemaining), recorder.Grouped(ab.PlannedDV)))
 }
 
@@ -413,6 +652,7 @@ func (w *World) recordBurnStalled(c *spacecraft.Spacecraft) {
 // vessel being left names the vessel being taken.
 func (w *World) recordActiveSwitch(to *spacecraft.Spacecraft) {
 	if a := w.ActiveCraft(); to != nil && a != nil && to.ID != a.ID {
+		w.flushPendingRows() // a deferred row keeps the outgoing vessel's miss: tail
 		w.recordRow("active vessel → " + to.Name)
 	}
 }
@@ -425,7 +665,25 @@ func (w *World) swapRecording() {
 	if w.RecordingsDir == "" || c == nil || (w.Recording != nil && w.rec.vesselID == c.ID) {
 		return
 	}
-	if w.OpenActiveRecording() == nil {
+	// The outgoing vessel keeps its file open as a background slot (fix K).
+	if w.Recording != nil && w.rec.vesselID != 0 {
+		if w.recBg == nil {
+			w.recBg = map[uint64]*recSlot{}
+		}
+		w.recBg[w.rec.vesselID] = &recSlot{w.Recording, w.rec}
+	}
+	w.Recording, w.rec = nil, recState{}
+	if s := w.recBg[c.ID]; s != nil {
+		delete(w.recBg, c.ID)
+		w.Recording, w.rec = s.r, s.st
+		w.syncLiftoffHeader(c, s.r)
+		w.recMark(c)
+		w.recordRow("active vessel → " + c.Name)
+		return
+	}
+	if r, st, err := w.openRecordingFor(c); err == nil {
+		w.Recording, w.rec = r, st
+		w.recMark(c)
 		w.recordRow("active vessel → " + c.Name)
 	}
 }
@@ -439,7 +697,7 @@ func (w *World) recordStage(c *spacecraft.Spacecraft, dropped []spacecraft.Stage
 	for i, s := range dropped {
 		names[i] = s.Name
 	}
-	w.recordRowFor(c, fmt.Sprintf("stage: %s jettisoned, %s lit", strings.Join(names, "+"), c.Stages[0].Name))
+	w.recordRowFor(c, fmt.Sprintf("stage: %s jettisoned, %s lit", strings.Join(names, "+"), c.Stages[spacecraft.LitStageIdx(c.Stages)].Name))
 }
 
 // recordSplit writes undock or batch release for the restored vessels (the
@@ -481,4 +739,241 @@ func (w *World) recordBump(c *spacecraft.Spacecraft, partner string, speedMS flo
 		t += ", re-arm latched"
 	}
 	w.recordRowFor(c, t)
+}
+
+type pendingRow struct {
+	c    *spacecraft.Spacecraft
+	text string
+}
+
+// InputSnap is the Active Vessel's trajectory inputs at one moment, taken
+// before a key is handled; RecordInputChanges diffs against it.
+type InputSnap struct {
+	w                   *World
+	c                   *spacecraft.Spacecraft
+	pitch, head         float64
+	portPitch, portYaw  float64
+	aimAlong, aimAcross float64
+	rodOn               bool
+	rodRate             float64
+	inertial            orbital.Vec3
+}
+
+// InputSnapshot reads the Active Vessel's trajectory inputs.
+func (w *World) InputSnapshot() InputSnap {
+	c := w.ActiveCraft()
+	if c == nil {
+		return InputSnap{}
+	}
+	s := InputSnap{w: w, c: c, pitch: c.PitchTrim, head: c.HeadingTrim,
+		portPitch: c.PortPitchTrim, portYaw: c.PortYawTrim, inertial: c.InertialDir}
+	if ap := c.Landing; ap != nil {
+		s.aimAlong, s.aimAcross, s.rodOn, s.rodRate = ap.AimAlongM, ap.AimAcrossM, ap.ROD, ap.RODRateMps
+	}
+	return s
+}
+
+// NoteTrimReset labels the next RecordInputChanges rows as a `|` reset.
+func (w *World) NoteTrimReset() { w.recReset = true }
+
+// recDeg is a trim in degrees as the file prints it: no trailing zeros, U+2212
+// for minus, no "\u22120".
+func recDeg(rad float64) string {
+	d := math.Round(rad*180/math.Pi*100) / 100
+	return recSigned(d, "") + "\u00b0"
+}
+
+// recSigned prints v with U+2212 for minus and no sign on zero; plus adds "+" to positives.
+func recSigned(v float64, plus string) string {
+	s := strconv.FormatFloat(math.Abs(v), 'f', -1, 64)
+	switch {
+	case s == "0":
+		return s
+	case v < 0:
+		return "\u2212" + s
+	}
+	return plus + s
+}
+
+// recDist is a distance the way the HUD's miss: signs it: + long, U+2212 short.
+func recDist(m float64) string {
+	switch {
+	case readout.Distance(math.Abs(m)) == readout.Distance(0):
+		return readout.Distance(0)
+	case m > 0:
+		return "+" + readout.Distance(m)
+	}
+	return "\u2212" + readout.Distance(-m)
+}
+
+// recCross is the HUD's cross: spelling: the distance, then R or L.
+func recCross(m float64) string {
+	switch {
+	case readout.Distance(math.Abs(m)) == readout.Distance(0):
+		return readout.Distance(0)
+	case m > 0:
+		return readout.Distance(m) + " R"
+	}
+	return readout.Distance(-m) + " L"
+}
+
+// landReadText is the readout the pilot flies by under [SITE], as the
+// TARGET box signs it.
+func landReadText(lb LandBeside) string {
+	if !lb.MissOK {
+		return ""
+	}
+	t := "miss " + recDist(lb.MissM) + " cross " + recCross(lb.CrossM)
+	if lb.Planned {
+		t += " (plan)"
+	}
+	return t
+}
+
+// siteTail is " \u00b7 miss ... cross ..." while the SITE frame is up and the
+// reading exists, else "".
+func (w *World) siteTail() string {
+	if w.NavMode != NavSite {
+		return ""
+	}
+	if lb, ok := w.LandBesideReading(); ok && lb.MissOK {
+		return " \u00b7 " + landReadText(lb)
+	}
+	return ""
+}
+
+// RecordInputChanges writes one row per input family the key just handled
+// changed (trims, aim, descent rate, inertial nudge); a key that changed
+// nothing writes nothing. Called once per key press, never per tick.
+func (w *World) RecordInputChanges(before InputSnap) {
+	c := w.ActiveCraft()
+	reset := w.recReset
+	w.recReset = false
+	if before.w != w || before.c != c || !w.recActive(c) {
+		return
+	}
+	w.recordHoldChange(c) // a frame or autopilot change the key made lands before its trim row
+	label := func(l string) string {
+		if reset {
+			return l + " reset"
+		}
+		return l
+	}
+	switch {
+	case c.PortPitchTrim != before.portPitch || c.PortYawTrim != before.portYaw:
+		w.recordRowFor(c, fmt.Sprintf("%s: port pitch %s yaw %s", label("trim"), recDeg(c.PortPitchTrim), recDeg(c.PortYawTrim)))
+	case c.PitchTrim != before.pitch || c.HeadingTrim != before.head:
+		t := fmt.Sprintf("%s: pitch %s hdg %s", label("trim"), recDeg(c.PitchTrim), recDeg(c.HeadingTrim))
+		var marks []string
+		if h := math.Abs(c.HeadingTrim); before.head == 0 && h != 0 && // a plain step is not a seed
+			math.Abs(h-spacecraft.HeadingTrimStepRad) > 1e-9 && math.Abs(h-spacecraft.HeadingTrimFineStepRad) > 1e-9 {
+			marks = append(marks, "heading seeded")
+			if before.pitch*c.PitchTrim < 0 {
+				marks = append(marks, "pitch sign flipped")
+			}
+		}
+		if len(marks) > 0 {
+			t += " (" + strings.Join(marks, ", ") + ")"
+		}
+		w.recordRowOrDefer(c, t)
+	}
+	if c.InertialDir != before.inertial && before.inertial.Norm() > 0 {
+		a := math.Acos(math.Max(-1, math.Min(1, c.InertialDir.Unit().Dot(before.inertial.Unit())))) * 180 / math.Pi
+		w.recordRowFor(c, fmt.Sprintf("trim: inertial nudged %s", recDeg(a*math.Pi/180)))
+	}
+	if ap := c.Landing; ap != nil {
+		if ap.AimAlongM != before.aimAlong || ap.AimAcrossM != before.aimAcross {
+			w.recordRowOrDefer(c, fmt.Sprintf("%s: %s cross %s", label("aim"), recDist(ap.AimAlongM), recCross(ap.AimAcrossM)))
+		}
+		switch {
+		case ap.ROD && (!before.rodOn || ap.RODRateMps != before.rodRate):
+			w.recordRowFor(c, "rod: "+recSigned(ap.RODRateMps, "+")+" m/s")
+		case !ap.ROD && before.rodOn:
+			w.recordRowFor(c, "rod: off")
+		}
+	}
+}
+
+// recordRowOrDefer writes a trim/aim row. Under [SITE] the miss: tail has to be
+// the readout after the press took effect, and the forecast behind it is
+// recomputed in the tick, so the row waits for the first tick after the press
+// (one row per press, in press order, each with that tick's reading).
+func (w *World) recordRowOrDefer(c *spacecraft.Spacecraft, text string) {
+	if w.NavMode != NavSite {
+		w.recordRowFor(c, text)
+		return
+	}
+	w.recPending = append(w.recPending, pendingRow{c, text})
+}
+
+// flushPendingRows writes the deferred rows with the current SITE readout.
+func (w *World) flushPendingRows() {
+	for _, p := range w.recPending {
+		w.recordRowFor(p.c, p.text+w.siteTail())
+	}
+	w.recPending = nil
+}
+
+// apLabel names the landing autopilot's state for the file.
+func (w *World) apLabel(c *spacecraft.Spacecraft) string {
+	switch ap := c.Landing; {
+	case ap == nil || !ap.Engaged:
+		return "off"
+	case ap.Nose:
+		return "Site+ nose hold"
+	}
+	return "Site+ auto"
+}
+
+// recordNavChange writes `nav: <frame>` when the nav frame differs from the
+// last one on file, whether `;` or the automatic switch moved it.
+func (w *World) recordNavChange(c *spacecraft.Spacecraft) {
+	n := w.NavMode.Tag()
+	if n == w.rec.nav {
+		return
+	}
+	seen := w.rec.nav != ""
+	w.rec.nav = n
+	if seen {
+		w.noteRecordingError(w.Recording.Write(w.rowFor(c, "nav: "+n)))
+	}
+}
+
+// recordAutopilotChange writes `autopilot: <state>` on engage, disengage and
+// the nose hold, whatever changed it (keys, landing end, link loss).
+func (w *World) recordAutopilotChange(c *spacecraft.Spacecraft, r *recorder.Recording, rs *recState) {
+	a := w.apLabel(c)
+	if a == rs.ap {
+		return
+	}
+	seen := rs.ap != ""
+	rs.ap = a
+	if seen {
+		w.noteRecordingError(r.Write(w.rowFor(c, "autopilot: "+a)))
+	}
+}
+
+// RecordDeorbitRefusal writes one row for a refused B or N press (no row for a
+// refusal otherwise: the footer is the only trace).
+func (w *World) RecordDeorbitRefusal(reason string) { w.recordRow("deorbit refused: " + reason) }
+
+// recordDeorbit writes the plan line N and B plant.
+func (w *World) recordDeorbit(p *DeorbitPlan) {
+	aim, side, long := "stop", "long", p.LongM
+	if p.Impact {
+		aim = "impact"
+	}
+	if long < 0 {
+		side, long = "short", -long
+	}
+	verb := "deorbit"
+	if p.Boostback {
+		verb = "boostback"
+	}
+	w.recordRow(fmt.Sprintf("%s: %s, \u0394v %s m/s retro in %s, %s %s %s", verb, p.Site, recorder.Grouped(p.DV),
+		recorder.TPlus(p.In), aim, readout.Distance(long), side))
+	if p.EntryDV > 0 { // the entry burn is its own event
+		w.recordRow(fmt.Sprintf("entry burn: \u0394v %s m/s from %s, %s after the boostback", recorder.Grouped(p.EntryDV),
+			readout.Distance(p.EntryAltM), recorder.TPlus(p.EntryIn)))
+	}
 }

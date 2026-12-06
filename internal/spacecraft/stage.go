@@ -11,6 +11,7 @@ const (
 	FuelTypeHypergolic = "hypergolic" // Aerozine 50 + N2O4 (LM, SPS) — yellow-amber
 	FuelTypeSolid      = "solid"      // APCP (SLS SRB) — orange-red
 	FuelTypeArgon      = "argon"      // Hall thruster (Starlink) — blue-violet
+	FuelTypeXenon      = "xenon"      // Hall thruster (Gateway PPE) — blue-violet
 )
 
 // Command-source constants (v0.23 / ADR 0027). A stage's CommandSource
@@ -103,6 +104,15 @@ type Stage struct {
 	// Isp is the main-engine specific impulse in seconds. Used
 	// by the rocket equation in finite-burn integration.
 	Isp float64
+
+	// ThrustVac / IspSL / IspVac (ADR 0070) are the engine's catalog figures:
+	// its thrust in vacuum and its Isp at sea level and in vacuum. Mass flow is
+	// fixed (ThrustVac / (g0 IspVac)); SetAmbient sets Thrust and Isp from them
+	// for the air the stage is in. Not saved: RestoreEngine rebuilds them on
+	// load. Zero IspVac = a flat engine whose Thrust / Isp never move.
+	ThrustVac float64 `json:",omitempty"`
+	IspSL     float64 `json:",omitempty"`
+	IspVac    float64 `json:",omitempty"`
 
 	// MonopropMass is the current RCS-pool propellant mass in kg.
 	// Per-stage: each stage carries its own RCS budget. The
@@ -248,6 +258,18 @@ type Stage struct {
 	// across a decouple. `omitempty`.
 	HasParachute bool `json:",omitempty"`
 
+	// LandingThrottle (ADR 0069 decision 10) marks this stage for a one-burn
+	// landing: the autopilot times its brake to end at the ground and never
+	// asks for more than this fraction of the stage's thrust. 0 = unmarked
+	// (the descent-rate schedule of ADR 0067). Read from Stages[0] by
+	// Spacecraft.LandingThrottle; saved with omitempty, so old saves load off.
+	LandingThrottle float64 `json:",omitempty"`
+
+	// SuperThrust / SuperIsp (ADR 0069 decision 6) are the stage's SuperDraco
+	// engine on the same tank; Thrust / Isp stay the Dracos. 0 = none.
+	SuperThrust float64 `json:",omitempty"`
+	SuperIsp    float64 `json:",omitempty"`
+
 	// CommandSource (v0.23 / ADR 0027) declares whether this stage is a
 	// control point: CommandCrewed / CommandProbe / CommandNone (empty).
 	// Authored on the Part (ADR 0026 catalog) and carried here so it
@@ -281,6 +303,77 @@ type Stage struct {
 	CargoKg   float64 `json:",omitempty"`
 	HoldKg    float64 `json:",omitempty"`
 	CargoHold bool    `json:",omitempty"`
+
+	// NavSigmaAlongM / NavSigmaAcrossM (ADR 0067 decision 3): the landing
+	// computer's 1-sigma site error with no link, set on the command part of an
+	// Apollo-shaped vessel; zero is modern. Saved with the stage: a VAB-built or
+	// edited stack has no catalog run to re-derive it from. A save that stored
+	// zero (older) falls back to the catalog run: see Spacecraft.NavSigma.
+	NavSigmaAlongM, NavSigmaAcrossM float64
+
+	// RecoverMode / RecoverSiteID (ADR 0069 decision 12) are the pad's `recover:`
+	// choice for this stage: where it flies home from the drop. The site is the
+	// LZ site (or the drone ship's) the choice resolved to at launch. Saved
+	// (schema 25); absent = RecoverNone.
+	RecoverMode   RecoverMode `json:",omitempty"`
+	RecoverSiteID uint64      `json:",omitempty"`
+
+	// HeldKg (ADR 0069 decision 15) is the landing reserve held back at
+	// cutoff: moved out of FuelMass into DryMass, so the engine reads dry
+	// and the mass stays whole. The drop moves it back. Saved (schema 25).
+	HeldKg float64 `json:",omitempty"`
+
+	// BoosterHalf (ADR 0069 decision 11) marks one half of a split booster
+	// pair, so a reload draws it one column wide without inferring it from
+	// the thrust. Saved (schema 25).
+	BoosterHalf bool `json:",omitempty"`
+}
+
+// RecoverMode is where a stage flies home to (ADR 0069 decision 12).
+type RecoverMode int
+
+const (
+	RecoverNone RecoverMode = iota // burns to dry, falls as debris or by hand
+	RecoverLZ                      // an LZ at a site
+	RecoverShip                    // a drone ship stationed downrange
+	RecoverShipAuto                // `ship auto` (ADR 0071 decision 3): the ship is put under the fall; saved as this value of the same field
+)
+
+// IsShip is a ship pick, typed or auto.
+func (m RecoverMode) IsShip() bool { return m == RecoverShip || m == RecoverShipAuto }
+
+// RecoverPick is the pad's `recover:` choice for one stage before launch: the
+// mode and, for a ship, how far downrange it is stationed (ShipKm 0 is `ship auto`).
+type RecoverPick struct {
+	Mode   RecoverMode
+	ShipKm float64
+}
+
+// CanRecover is ADR 0069 decision 11's rule read for the pad: the stage has
+// legs, a command source and an engine, so it can land under its own power.
+func (s Stage) CanRecover() bool {
+	return s.CanSoftLand && s.Thrust > 0 && IsCommandSource(s.CommandSource)
+}
+
+// HoldReserve moves the stage's remaining propellant out of the tank and into
+// its dry mass (decision 15: the cutoff). The total is unchanged.
+func (s *Stage) HoldReserve() {
+	if s.FuelMass <= 0 {
+		return
+	}
+	s.HeldKg += s.FuelMass
+	s.DryMass += s.FuelMass
+	s.FuelMass = 0
+}
+
+// ReleaseReserve puts the held propellant back in the tank (the drop).
+func (s *Stage) ReleaseReserve() {
+	if s.HeldKg <= 0 {
+		return
+	}
+	s.DryMass -= s.HeldKg
+	s.FuelMass += s.HeldKg
+	s.HeldKg = 0
 }
 
 // SumDryMass returns the total dry mass across every stage in kg.
@@ -428,6 +521,18 @@ func LitStageOf(stages []Stage) Stage {
 	return stages[LitStageIdx(stages)]
 }
 
+// LitPropellant is the lit stage's propellant word for the spiral's card and
+// flashes (ADR 0073 decision 4); a stage that names none reads "argon", the
+// word every spiral used before xenon.
+func (s *Spacecraft) LitPropellant() string {
+	if len(s.Stages) > 0 {
+		if ft := s.Stages[s.LitStage()].FuelType; ft != "" {
+			return ft
+		}
+	}
+	return FuelTypeArgon
+}
+
 // LitStage returns the lit stage's index on s (see LitStageIdx).
 func (s *Spacecraft) LitStage() int { return LitStageIdx(s.Stages) }
 
@@ -514,6 +619,15 @@ func (s *Spacecraft) ActiveStageFuel() float64 {
 		f += s.Stages[i].FuelMass
 	}
 	return f
+}
+
+// LandingThrottle is the one-burn landing mark of the bottom stage (ADR 0069
+// decision 10): the largest throttle its landing burn uses, 0 when unmarked.
+func (s *Spacecraft) LandingThrottle() float64 {
+	if len(s.Stages) == 0 {
+		return 0
+	}
+	return s.Stages[0].LandingThrottle
 }
 
 // BurnFuel decrements the lit set's main-engine fuel by amount (kg), split
@@ -607,6 +721,9 @@ func (s *Spacecraft) drivenMembers(core float64) (idx []int, theta []float64) {
 
 func (s *Spacecraft) boosterThrottleOr(core float64) float64 {
 	if s.BoosterThrottle == nil {
+		if s.CoreAuto() { // the hold is the core's alone: the boosters stay at the player's value
+			return math.Max(0, math.Min(1, s.Throttle))
+		}
 		return core
 	}
 	return math.Max(0, math.Min(1, *s.BoosterThrottle))

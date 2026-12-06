@@ -42,7 +42,8 @@ Falcon 9) with accurate thrust and fuel loadouts.
   Kepler-452 and TRAPPIST-1 are the other three. `Tab` switches the view
   between systems; a vessel stays in the system it spawned in.
 - A launch catalog that includes the Apollo stack on a Saturn V, SLS with
-  Orion, Falcon 9 with a Dragon, a Cargo Dragon or 24 Starlink satellites, plus
+  Orion, Falcon 9 with a Dragon, a Cargo Dragon or 24 Starlink satellites,
+  Falcon Heavy with the first two Gateway modules or Europa Clipper, plus
   tugs, relays, landers and probes.
 - Hand-flown launches from named sites (KSC, Baikonur and others) in a
   chase-cam launch view. On the pad with a target set, `G` warps you to the
@@ -91,6 +92,30 @@ The game is designed for a 140×40 terminal. It runs down to 104×24 and shows a
 "terminal too small" screen below that. Between the two sizes, HUD chips
 shrink to a compact form and, at worst, collapse behind a `▸ +N hidden`
 marker so they never overlap.
+
+Press `F8` to change the look. Dots (braille) draw in any terminal and are
+the default. The two solid looks draw planets, moons, hulls and the navball as
+filled squares: "solid coarse" needs sextant blocks and "solid fine" needs
+octant blocks. No font is shipped or needed on a terminal that draws them
+itself. The look is yours alone, and the game cannot tell whether your
+terminal draws it: boxes on screen mean press `F8` again.
+
+| Terminal | Solid fine (octants) | Solid coarse (sextants) |
+|---|---|---|
+| Ghostty 1.1.1+, kitty 0.40+, foot 1.20+, GNOME Terminal and other VTE 0.78+ | draws them | draws them |
+| WezTerm, iTerm2 3.6.7+, Alacritty 0.13.2+, Konsole, VS Code 1.108+ | needs a font that has them | draws them |
+
+A font that has the octant blocks fixes "solid fine" where the terminal does
+not draw them itself: Cascadia Mono, Iosevka and JuliaMono do. Through `mosh`
+the octants are dropped on a Mac client and on older Linux servers (use
+solid coarse there).
+
+Over ssh (a game on another machine, or a `--serve` guest), the game draws in
+full 24-bit colour only if your terminal's `COLORTERM` reaches the far end;
+otherwise it drops to 256 colours and planet textures band. Add
+`SendEnv COLORTERM` to `~/.ssh/config`, or in Ghostty set
+`shell-integration-features = ssh-env`. A plain sshd also needs
+`AcceptEnv COLORTERM`; `--serve` takes it as is.
 
 Flight School is on by default: a five-rung ladder that starts with the camera
 and the planner, then walks you through a pad launch to orbit and a
@@ -155,6 +180,17 @@ nix run github:nixos/nixpkgs/nixpkgs-unstable#terminal-space-program
 
 For a permanent installation, add `pkgs.terminal-space-program` to `environment.systemPackages`, or to `home.packages` if you use Home Manager.
 
+For every release the day it ships, run this repo's flake instead (it builds from source):
+
+```bash
+nix run github:jasonfen/terminal-space-program          # latest main
+nix run github:jasonfen/terminal-space-program/vX.Y.Z   # a tagged release (from the first release after v0.69.0)
+```
+
+If flakes are not enabled on your system, add `--extra-experimental-features 'nix-command flakes'` after `nix`.
+
+Or add `inputs.terminal-space-program.url = "github:jasonfen/terminal-space-program";` to your own flake and install `terminal-space-program.packages.${pkgs.stdenv.hostPlatform.system}.default`.
+
 > [!NOTE]
 > For nixpkgs-specific issues (outdated version, build failure, something not working on nixpkgs), please [open an issue on nixpkgs](https://github.com/NixOS/nixpkgs/issues) and ping the package maintainer @tomasriveral.
 
@@ -202,6 +238,8 @@ terminal-space-program --orbit moon --altitude 100km          # 100 km lunar orb
 terminal-space-program --system Lumen --orbit kern --loadout Kern-Stack
 terminal-space-program --orbit earth --altitude 400km --inclination 51.6
 terminal-space-program --launch-site KSC --loadout Saturn-V    # on the pad
+terminal-space-program --launch-site KSC --loadout Falcon-Heavy  # any loadout, any site: see --list-loadouts and --list-launch-sites
+terminal-space-program --load "[AUTOSAVE 1]"                  # start on a save (name as the Load menu shows it, or a file path)
 terminal-space-program --list-bodies --system Lumen           # discover names
 terminal-space-program --version
 ```

@@ -62,10 +62,14 @@ func unmarkedLoadoutIDs() []string {
 // loadouts.json with Raster-LS skipped by name, so the new golden predates S9's data edits.
 // Orion (ADR 0060) joined the set later (#770): re-captured with it, so goldenAllSerial covers the 39
 // loadouts again; the 38 without Orion still hashed to the old value, so only Orion moved the digest.
+// Lunar-Relay-Carrier-3 (ADR 0065 S1) joined the same way (2026-11-04): re-captured at 41 loadouts.
 // Falcon-9-Starlink-24 (ADR 0059 S1) joined the same way: without it the set still hashes to 88d7faf4012794fa.
+// Lander-Crewed (ADR 0067 S4c) joined the same way: without it the set still hashes to 57950846505cb07e.
+// Gateway (ADR 0073 S1, unmarked; Falcon-Heavy-Gateway is marked so stays out) joined the same way: without it the set still hashes to cc27e363f7b0a563.
+// Europa-Clipper (ADR 0073 S2, unmarked; Falcon-Heavy-Europa-Clipper is marked so stays out) joined the same way: without it the set still hashes to eed8c72b0c878271.
 const (
 	goldenSaturnV   = "e3388b974dc8bb1c"
-	goldenAllSerial = "a81df9a77d83c5b8"
+	goldenAllSerial = "d37f0553aaa45bfb"
 )
 
 func TestSerialSpritesByteIdentical(t *testing.T) {
@@ -279,5 +283,29 @@ func TestLaunchViewPaintsBoosterFlamesFromTheirOwnGroup(t *testing.T) {
 	v.Render(w, 140, 40)
 	if got := v.canvas.CountColor(solid); got != 0 {
 		t.Errorf("burned-out boosters still paint %d flame cells", got)
+	}
+}
+
+// ADR 0064 decision 6 guard 8: the Falcon Heavy pair draws as two 3-px side
+// columns (the core's authored 3; it renders 4 after the width floor), 20 rows, bases level with the core.
+func TestLaunchStackLayoutFalconHeavyPair(t *testing.T) {
+	st := spacecraft.Loadouts["Falcon-Heavy"].Stages
+	if !boosterPairAt(st, 0) {
+		t.Fatal("boosterPairAt(Falcon-Heavy, 0) = false")
+	}
+	if w := boosterColumnWidthPx(st[0]); w != 3 {
+		t.Errorf("boosterColumnWidthPx = %d, want 3 (the core's own width)", w)
+	}
+	rs := launchStackLayout(st)
+	sides := bodyRects(rs, rectSide)
+	if len(sides) != 2 {
+		t.Fatalf("side rects = %d, want 2: %+v", len(sides), rs)
+	}
+	core := bodyRects(rs, rectBody)[0]
+	wantOff := float64(stageSpriteWidthPx(st[1]))/2 + 1.5 + 1
+	for _, r := range sides {
+		if r.width != 3 || r.rows != 20 || r.rowBase != core.rowBase || r.rows != core.rows || math.Abs(math.Abs(r.xOffset)-wantOff) > 1e-9 {
+			t.Errorf("side rect %+v, want width 3, 20 rows level with core %+v, |xOffset| %v", r, core, wantOff)
+		}
 	}
 }

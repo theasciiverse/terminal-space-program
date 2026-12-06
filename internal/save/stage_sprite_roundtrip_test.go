@@ -1,6 +1,8 @@
 package save
 
 import (
+	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/jasonfen/terminal-space-program/internal/sim"
@@ -92,5 +94,96 @@ func TestCatalogModuleSpriteSurvivesTheWire(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("no catalog parts checked")
+	}
+}
+
+// ADR 0069 decision 10 (S5): the one-burn landing mark survives the wire stage
+// by stage for every shipped loadout, and a save written before it existed
+// (no landing_throttle key) loads every stage unmarked, with no schema bump.
+func TestLandingThrottleSurvivesTheWireAndOldSavesLoadOff(t *testing.T) {
+	var marked int
+	for _, id := range spacecraft.LoadoutOrder {
+		stages := spacecraft.NewFromLoadout(id).Stages
+		back := wireStagesToSim(simStagesToWire(stages))
+		for i, want := range stages {
+			if want.LandingThrottle > 0 {
+				marked++
+			}
+			if back[i].SuperThrust != want.SuperThrust || back[i].SuperIsp != want.SuperIsp {
+				t.Errorf("%s stage %d: SuperDraco %v/%v after the wire, want %v/%v", id, i, back[i].SuperThrust, back[i].SuperIsp, want.SuperThrust, want.SuperIsp)
+			}
+			if back[i].LandingThrottle != want.LandingThrottle {
+				t.Errorf("%s stage %d (%s): landing throttle %v after the wire, want %v", id, i, want.Name, back[i].LandingThrottle, want.LandingThrottle)
+			}
+		}
+	}
+	if marked == 0 {
+		t.Fatal("positive control: no shipped loadout carries the mark, the loop would prove nothing")
+	}
+	var old []Stage
+	if err := json.Unmarshal([]byte(`[{"Name":"F9-S1","thrust":7607000,"can_soft_land":true}]`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if got := wireStagesToSim(old)[0].LandingThrottle; got != 0 {
+		t.Errorf("a stage saved without the key loads with landing throttle %v, want 0 (off)", got)
+	}
+}
+
+// ADR 0069 decision 11 build note (ADR 0064 review F1): a dropped Falcon Heavy
+// side booster is one column of the pair, 3 px, and reloads at 3, not the
+// pair's 6. The equal case: the whole pair, still in the stack, stays 6.
+func TestBoosterHalfSpriteWidthSurvivesTheWire(t *testing.T) {
+	fh := spacecraft.NewFromLoadout("Falcon-Heavy")
+	pair := fh.Stages[0]
+	if pair.LaunchSpriteWidthPx != 6 {
+		t.Fatalf("setup: Side Boosters width = %d, want 6", pair.LaunchSpriteWidthPx)
+	}
+	if got := wireStagesToSim(simStagesToWire([]spacecraft.Stage{pair}))[0].LaunchSpriteWidthPx; got != 6 {
+		t.Errorf("the whole pair reloads at %d px, want 6", got)
+	}
+	half := pair
+	half.Thrust /= 2 // what sim.splitBoosterStage does to the stage
+	half.LaunchSpriteWidthPx = 3
+	if got := wireStagesToSim(simStagesToWire([]spacecraft.Stage{half}))[0].LaunchSpriteWidthPx; got != 3 {
+		t.Errorf("a dropped half reloads at %d px, want 3", got)
+	}
+	// Schema 25: the mark says so, not the thrust. A half whose thrust is no longer
+	// exactly half the catalog's (a mark and a thrust that disagree) still reloads
+	// at 3, and a whole pair that carries no mark stays 6.
+	half.BoosterHalf, half.Thrust = true, pair.Thrust*0.4
+	if got := wireStagesToSim(simStagesToWire([]spacecraft.Stage{half}))[0].LaunchSpriteWidthPx; got != 3 {
+		t.Errorf("a marked half with an odd thrust reloads at %d px, want 3", got)
+	}
+}
+
+// ADR 0070: the save keeps only the live Thrust and Isp; a loaded stage gets
+// its sea-level / vacuum pair and vacuum thrust back from the catalog, so the
+// engine goes on following the air after a reload (no schema bump).
+func TestStageEngineSurvivesTheWire(t *testing.T) {
+	checked := 0
+	for _, id := range spacecraft.LoadoutOrder {
+		c := spacecraft.NewFromLoadout(id)
+		c.SetAmbient(0.3) // a vessel saved partway up
+		back := wireStagesToSim(simStagesToWire(c.Stages))
+		for i, want := range c.Stages {
+			if want.IspSL == want.IspVac {
+				continue
+			}
+			checked++
+			got := back[i]
+			if got.IspSL != want.IspSL || got.IspVac != want.IspVac || math.Abs(got.ThrustVac-want.ThrustVac) > 1e-9*want.ThrustVac {
+				t.Errorf("%s stage %d (%s): engine %v/%v vac thrust %v after the wire, want %v/%v %v",
+					id, i, want.Name, got.IspSL, got.IspVac, got.ThrustVac, want.IspSL, want.IspVac, want.ThrustVac)
+			}
+		}
+	}
+	if checked < 20 {
+		t.Fatalf("only %d pressure-sensitive stages checked: the loop is not reaching the catalog", checked)
+	}
+	// A stage the catalog does not name (a VAB-built one saved mid-ascent, schema 25)
+	// keeps its own curve: RestoreEngine has nothing to look up.
+	vab := spacecraft.Stage{Name: "My Booster", Thrust: 5.5e5, Isp: 250, ThrustVac: 6e5, IspSL: 230, IspVac: 290, FuelMass: 1000, DryMass: 100}
+	if got := wireStagesToSim(simStagesToWire([]spacecraft.Stage{vab}))[0]; got.IspSL != 230 || got.IspVac != 290 || got.ThrustVac != 6e5 {
+		t.Errorf("unnamed stage: engine %v/%v vac thrust %v after the wire, want 230/290 6e5", got.IspSL, got.IspVac, got.ThrustVac)
 	}
 }

@@ -232,6 +232,9 @@ func isNearHemisphere(pointFromBody, cameraFromBody orbital.Vec3) bool {
 // the bottom braille row.
 func (v *LaunchView) Render(w *sim.World, totalCols, totalRows int) string {
 	v.Resize(totalCols, totalRows)
+	if v.hudSource != nil {
+		v.canvas.SetLook(canvasLook(v.hudSource.settings))
+	}
 	v.canvas.Clear()
 
 	craft := w.ActiveCraft()
@@ -534,14 +537,16 @@ func (v *LaunchView) renderScene(w *sim.World, craft *spacecraft.Spacecraft, cor
 	v.canvas.Center(camWorld)
 
 	// Horizon band + two-step sky above (v0.40 / #424).
-	v.drawHorizonAndFill(body, bodyCentre, altitudeM)
+	v.drawHorizonAndFill(body, bodyCentre, altitudeM, vShipSea(w))
 
 	// Current-orbit ellipse, rendered exactly as the orbit-map screens
 	// do (same DrawEllipseClass Real-class path + apo/peri markers).
 	// Drawn after the body fill so the near arc paints over the disk and
 	// the far arc is depth-culled behind it; drawn before the surface
 	// markers + rocket so those layer on top. v0.14+.
-	v.drawOrbitPath(craft, bodyCentre)
+	// While the descent forecast is on screen the orbit is the lesser line:
+	// faint dotted backdrop (Jason 2026-11-11), bright again climbing or in orbit.
+	v.drawOrbitPath(craft, bodyCentre, descending && len(corridor.Impact.GroundPath) >= 2)
 	v.drawTargetOrbitPath(w, craft, bodyCentre)
 
 	// Descent half (ADR 0043 §3): the dashed arc down to the ground and
@@ -574,6 +579,7 @@ func (v *LaunchView) renderScene(w *sim.World, craft *spacecraft.Spacecraft, cor
 
 	// Pad marker at the active craft's launch site, depth-culled.
 	v.drawPadMarker(w, craft, bodyCentre, camFromBody)
+	v.drawTargetSiteMarks(w, bodyCentre, camFromBody)
 
 	// Launch tower (Slice 2): body-fixed multi-cell sprite at the pad.
 	v.drawLaunchTower(w, craft, bodyCentre, camFromBody, scale)
@@ -684,7 +690,7 @@ func (v *LaunchView) drawComposedRocket(craft *spacecraft.Spacecraft, anchorWorl
 	}
 	flameThrottle := 0.0
 	if craft.ManualBurn != nil || craft.ActiveBurn != nil {
-		flameThrottle = craft.Throttle
+		flameThrottle = craft.EffectiveThrottle()
 	}
 	frameIdx := int(time.Now().UnixMilli()/flameFrameMs) % 2
 	// A marked booster stage draws as two columns beside the core (ADR 0058
@@ -850,7 +856,15 @@ func (v *LaunchView) chaseHAxis(c *spacecraft.Spacecraft, body bodies.CelestialB
 		return axis
 	}
 	if v.hAxisLatched {
-		return v.hAxisValue
+		// The latch is inertial but a parked vessel turns with its body, so
+		// re-level it against today's local up (2026-11-03: 2 h of warp left it
+		// 0.7° tilted and the ground circle, which assumes a level axis, drew
+		// 130 m under a landed LM).
+		level := v.hAxisValue.Sub(localUp.Scale(v.hAxisValue.Dot(localUp)))
+		if n := level.Norm(); n > 1e-6 {
+			v.hAxisValue = level.Scale(1 / n)
+			return v.hAxisValue
+		}
 	}
 	return chaseSurfaceEastAxis(body, camFromBody)
 }
@@ -913,8 +927,11 @@ const (
 // bodies with an Atmosphere: an airless body (the Moon) keeps a black sky at
 // any altitude, which is physically correct and needs no special case.
 // altitudeM fades the whole sky to black by the atmosphere's CutoffAltitude.
-func (v *LaunchView) drawHorizonAndFill(body bodies.CelestialBody, bodyPos orbital.Vec3, altitudeM float64) {
+func (v *LaunchView) drawHorizonAndFill(body bodies.CelestialBody, bodyPos orbital.Vec3, altitudeM float64, sea bool) {
 	surface := body.SurfaceColorHex()
+	if sea { // a drone ship floats: the ground is the globe's ocean (#1034)
+		surface = string(render.ColorEarthOcean)
+	}
 	apron := []widgets.HorizonBand{
 		{Color: lightenHex(surface, groundApronLightenFrac), Rows: groundApronRows},
 	}
@@ -1058,7 +1075,7 @@ func launchOcclusionPxR(b bodies.CelestialBody, scale float64) int {
 	return int(math.Round(b.RadiusMeters() * scale))
 }
 
-func (v *LaunchView) drawOrbitPath(craft *spacecraft.Spacecraft, bodyCentre orbital.Vec3) {
+func (v *LaunchView) drawOrbitPath(craft *spacecraft.Spacecraft, bodyCentre orbital.Vec3, faint bool) {
 	if craft.Landed {
 		return
 	}
@@ -1071,7 +1088,11 @@ func (v *LaunchView) drawOrbitPath(craft *spacecraft.Spacecraft, bodyCentre orbi
 	primaryPxR := launchOcclusionPxR(craft.Primary, scale)
 	// Real class, bright (ADR 0041 §2) — same treatment as the orbit map's
 	// own-craft ellipse.
-	v.canvas.DrawEllipseClass(el, bodyCentre, 360, widgets.ClassReal, bodyCentre, primaryPxR, render.ColorCurrentOrbit)
+	class, col := widgets.ClassReal, render.ColorCurrentOrbit
+	if faint {
+		class, col = widgets.ClassScenery, render.ColorDim
+	}
+	v.canvas.DrawEllipseClass(el, bodyCentre, 360, class, bodyCentre, primaryPxR, col)
 	peri := bodyCentre.Add(orbital.PositionAtTrueAnomaly(el, 0))
 	apo := bodyCentre.Add(orbital.PositionAtTrueAnomaly(el, math.Pi))
 	// Unified single-glyph apsis markers (ADR 0020) — same ▼/▲ as the
@@ -1099,7 +1120,7 @@ func (v *LaunchView) drawOrbitPath(craft *spacecraft.Spacecraft, bodyCentre orbi
 // pad and tower use — a contact point on the far side of the body would
 // otherwise draw straight through the planet.
 func (v *LaunchView) drawDescentArc(bodyCentre, camFromBody orbital.Vec3, dc sim.DescentCorridor) {
-	if len(dc.Impact.Path) < 2 {
+	if len(dc.Impact.GroundPath) < 2 {
 		return
 	}
 	alarm := dc.Margin.State == sim.MarginInsufficient
@@ -1107,20 +1128,20 @@ func (v *LaunchView) drawDescentArc(bodyCentre, camFromBody orbital.Vec3, dc sim
 	if alarm {
 		arcColor = render.ColorAlert
 	}
-	pts := make([]orbital.Vec3, len(dc.Impact.Path))
-	for i, p := range dc.Impact.Path {
+	pts := make([]orbital.Vec3, len(dc.Impact.GroundPath))
+	for i, p := range dc.Impact.GroundPath {
 		pts[i] = bodyCentre.Add(p)
 	}
 	v.canvas.PlotPolylineClass(pts, arcColor, widgets.ClassPlanned)
 
-	if !isNearHemisphere(dc.Impact.Point, camFromBody) {
+	if !isNearHemisphere(dc.Impact.GroundPoint, camFromBody) {
 		return
 	}
 	state := render.MarkerNominal
 	if alarm {
 		state = render.MarkerAlarm
 	}
-	drawMarker(v.canvas, bodyCentre.Add(dc.Impact.Point), render.MarkerImpact, state, "", widgets.CellTag{})
+	drawMarker(v.canvas, bodyCentre.Add(dc.Impact.GroundPoint), render.MarkerImpact, state, "", widgets.CellTag{})
 }
 
 // secondsToDuration converts a float64 seconds reading (sim.BurnAtCue /
@@ -1149,11 +1170,11 @@ func secondsToDuration(s float64) time.Duration {
 // path capped to the ascent horizon whether or not it ever finds ground
 // contact.
 func (v *LaunchView) drawAscentArc(bodyCentre orbital.Vec3, arc sim.AscentPath) {
-	if len(arc.Path) < 2 {
+	if len(arc.GroundPath) < 2 {
 		return
 	}
-	pts := make([]orbital.Vec3, len(arc.Path))
-	for i, p := range arc.Path {
+	pts := make([]orbital.Vec3, len(arc.GroundPath))
+	for i, p := range arc.GroundPath {
 		pts[i] = bodyCentre.Add(p)
 	}
 	v.canvas.PlotPolylineClass(pts, render.ColorPredictedPath, widgets.ClassPlanned)
@@ -1606,7 +1627,9 @@ func (v *LaunchView) composeHUDLine(w *sim.World, c *spacecraft.Spacecraft) stri
 		return v.theme.Primary.Render("[b] ignite · [space] stage · [z/x] throttle")
 	}
 	tPlus := time.Duration(0)
-	if w.LaunchSessionActive && !w.LaunchT0.IsZero() {
+	if met, ok := w.MissionElapsed(); ok { // since liftoff, not since the view opened
+		tPlus = met
+	} else if w.LaunchSessionActive && !w.LaunchT0.IsZero() {
 		tPlus = w.Clock.SimTime.Sub(w.LaunchT0)
 	}
 	downrange := -1.0 // no launch site: formatLaunchHUD omits the field (#611)
@@ -1713,4 +1736,50 @@ func overlayHUDStrip(canvasStr, hud string) string {
 		hud = string(hudRunes[:tailWidth])
 	}
 	return canvasStr[:idx+1] + hud
+}
+
+// drawTargetSiteMarks draws the targeted site in the chase view (ADR 0067 P26):
+// the landing view's ⚑ (and ⌖ where the computer's site differs), in TARGET
+// green, depth-culled like the pad. Nothing with no site targeted; other
+// flags stay on the map.
+func (v *LaunchView) drawTargetSiteMarks(w *sim.World, bodyPos, camFromBody orbital.Vec3) {
+	if w.Target.Kind != sim.TargetSite {
+		return
+	}
+	st, ok := w.ProximityState()
+	if !ok || !st.Surface {
+		return
+	}
+	primaryPos := w.BodyPosition(w.ActiveCraft().Primary)
+	flag, cs := st.TargetWorld.Sub(primaryPos), computerSiteWorld(st).Sub(primaryPos)
+	if !isNearHemisphere(flag, camFromBody) {
+		return
+	}
+	differs := cs.Sub(flag).Norm() > 0.5
+	if differs {
+		v.canvas.SetCellOverlayColored(bodyPos.Add(cs), computerSiteGlyph, render.ColorTarget)
+	}
+	if flagRevealed(differs, st.RangeM) { // the landing view's reveal rule
+		if vShipSea(w) { // the deck: one cell either side of the flag along the screen's horizontal
+			cell := v.canvas.Basis().X.Scale(2 / v.canvas.Scale())
+			for _, d := range []orbital.Vec3{flag.Sub(cell), flag.Add(cell)} {
+				v.canvas.SetCellOverlayColored(bodyPos.Add(d), landingDeckGlyph, render.ColorTarget)
+			}
+		}
+		v.canvas.SetCellOverlayColored(bodyPos.Add(flag), flagGlyph, render.ColorTarget)
+	}
+}
+
+// shipSeaNear is when the V view shows sea: the aimed site is a drone ship and
+// the vessel is within the flag-reveal range of it (boundary included), the
+// game's own "you are at the site" distance. A climb whose LZ is a ship sits
+// 600+ km off, so the pad stays land.
+func shipSeaNear(onShip bool, rangeM float64) bool {
+	return onShip && rangeM <= sim.SiteRevealRangeM
+}
+
+// vShipSea reports shipSeaNear for the world's aimed site on the body you are over.
+func vShipSea(w *sim.World) bool {
+	st, ok := w.ProximityState()
+	return ok && st.Surface && shipSeaNear(landingOnShip(w), st.RangeM)
 }

@@ -1,6 +1,7 @@
 package screens
 
 import (
+	"fmt"
 	"math"
 	"time"
 
@@ -61,6 +62,8 @@ func (v *OrbitView) buildTargetBox(w *sim.World) []string {
 			name, cells, titleBadge = v.targetCraftCells(w, c)
 		case sim.TargetGhost:
 			name, cells = v.targetGhostCells(w, c)
+		case sim.TargetSite:
+			name, cells = v.targetSiteCells(w, c)
 		}
 	}
 	// Rule C: the encounter half needs the ACTIVE craft's own trajectory
@@ -86,6 +89,20 @@ func (v *OrbitView) buildTargetBox(w *sim.World) []string {
 		}
 	}
 	title := v.theme.Primary.Render("TARGET") + "  " + name + titleBadge
+	// ADR 0066 decisions 9 and 10: against a surface target while flying, the
+	// Ap/Pe, lead and TCA rows are dead (dashes for ever), so they carry the
+	// land-beside picture. The box never moves.
+	if c != nil {
+		if lb, ok := w.LandBesideReading(); ok {
+			return []string{
+				title,
+				chipRow3(targetCols, "range:", cells.rangeV, "close:", cells.closingV, "rel:", cells.relV),
+				chipRow2(targetCols, "ground:", readout.Distance(lb.GroundM), "bearing:", landBearingLabel(lb)),
+				landBesideLeadRow(cells, lb),
+				landMissRow(lb, c),
+			}
+		}
+	}
 	return []string{
 		title,
 		// #478 A4: "closing:" -> "close:" and "rel" -> "rel:" (tighter
@@ -144,7 +161,7 @@ func (v *OrbitView) targetBodyCells(w *sim.World, c *spacecraft.Spacecraft) (str
 	if !ro.Hyperbolic {
 		if nCraft, ok := craftOrbitNormalForRelativeIncl(c); ok {
 			nTarget := orbital.OrbitNormalWorld(b)
-			if diLabel, ok := v.deltaInclLabel(nCraft, nTarget, false); ok {
+			if diLabel, ok := v.deltaInclLabel(nCraft, nTarget); ok {
 				cells.deltaInclV = diLabel
 			}
 		}
@@ -218,7 +235,7 @@ func (v *OrbitView) targetCraftCells(w *sim.World, c *spacecraft.Spacecraft) (st
 	}
 	if nTarget, ok := w.TargetPlaneNormal(); ok {
 		if nCraft, ok := craftOrbitNormalForRelativeIncl(c); ok {
-			if diLabel, ok := v.deltaInclLabel(nCraft, nTarget, !craftHasOrbit(tc)); ok {
+			if diLabel, ok := v.deltaInclLabel(nCraft, nTarget); ok {
 				cells.deltaInclV = diLabel
 			}
 		}
@@ -280,7 +297,9 @@ func (v *OrbitView) targetGhostCells(w *sim.World, c *spacecraft.Spacecraft) (st
 	gMu := gPrimary.GravitationalParameter()
 	gFrame := orbital.ReferenceFrameForPrimary(gPrimary)
 	gEl := orbital.ElementsFromStateInFrame(gRel, g.Vel, gMu, gFrame)
-	if gEl.A > 0 && !math.IsNaN(gEl.A) && !math.IsInf(gEl.A, 0) {
+	// A parked ghost's V = omega x R only looks like an ellipse (the
+	// craftHasOrbit trap, #375): Ap/Pe/incl stay dashed (ADR 0066).
+	if !g.Landed && gEl.A > 0 && !math.IsNaN(gEl.A) && !math.IsInf(gEl.A, 0) {
 		gPrimaryR := gPrimary.RadiusMeters()
 		gPeriAlt := gEl.Periapsis() - gPrimaryR
 		peLabel := readout.Distance(gPeriAlt)
@@ -293,7 +312,7 @@ func (v *OrbitView) targetGhostCells(w *sim.World, c *spacecraft.Spacecraft) (st
 	}
 	if nTarget, ok := w.TargetPlaneNormal(); ok {
 		if nCraft, ok := craftOrbitNormalForRelativeIncl(c); ok {
-			if diLabel, ok := v.deltaInclLabel(nCraft, nTarget, false); ok {
+			if diLabel, ok := v.deltaInclLabel(nCraft, nTarget); ok {
 				cells.deltaInclV = diLabel
 			}
 		}
@@ -315,7 +334,7 @@ func (v *OrbitView) targetGhostCells(w *sim.World, c *spacecraft.Spacecraft) (st
 	cells.relV = readout.Speed(vRel)
 	cells.closingV = readout.SignedSpeed(closing)
 	cells.leadV = targetLeadLabel(leadDeg, leadOK)
-	if gPrimary.ID == c.Primary.ID {
+	if gPrimary.ID == c.Primary.ID && !g.Landed {
 		if planT, planSep, planOK := v.planCells(w); planOK {
 			cells.tcaV, cells.approachV, cells.planned = planT, planSep, true
 		} else {
@@ -344,5 +363,143 @@ func (v *OrbitView) closestApproachCells(w *sim.World, c *spacecraft.Spacecraft)
 	if err != nil {
 		return "—", "—"
 	}
+	if planner.ApproachBeyond(tCA, closestApproachHorizonSec) {
+		return "> 4h", "—" // still closing when the search ends
+	}
 	return readout.Countdown(time.Duration(tCA * float64(time.Second))), readout.Distance(distCA)
+}
+
+// targetSiteCells is TARGET's surface-site branch (ADR 0066): range, closing and
+// rel against the site's surface point, and the plane difference; no orbit of
+// its own, so Ap/Pe/incl stay dashes. The landed branch's rows are the
+// land-beside readouts, swapped in by buildTargetBox.
+func (v *OrbitView) targetSiteCells(w *sim.World, c *spacecraft.Spacecraft) (string, targetBoxCells) {
+	cells := dashTargetBoxCells()
+	name := w.TargetName()
+	if !w.TargetSiteResolves() {
+		return name + " (not yet resolved)", cells
+	}
+	if nTarget, ok := w.TargetPlaneNormal(); ok {
+		if nCraft, ok := craftOrbitNormalForRelativeIncl(c); ok {
+			if diLabel, ok := v.deltaInclLabel(nCraft, nTarget); ok {
+				cells.deltaInclV = diLabel
+			}
+		}
+	}
+	rT, vT, ok := w.TargetStateRelativeToActivePrimary()
+	if !ok {
+		return name, cells
+	}
+	rRel := rT.Sub(c.State.R)
+	vRelVec := vT.Sub(c.State.V)
+	rangeM := rRel.Norm()
+	var closing float64
+	if rangeM > 0 {
+		closing = -rRel.Dot(vRelVec) / rangeM
+	}
+	cells.rangeV = readout.Distance(rangeM)
+	cells.relV = readout.Speed(vRelVec.Norm())
+	cells.closingV = readout.SignedSpeed(closing)
+	return name, cells
+}
+
+// landBesideLeadRow is the Δincl / lead row; the lead: cell becomes lpd: the
+// moment the path meets the ground (a landed target still times a launch, so
+// before that it reads lead: as today).
+func landBesideLeadRow(cells targetBoxCells, lb sim.LandBeside) string {
+	if !lb.ImpactOK {
+		return chipRow2(targetCols, readout.LabelDeltaIncl, cells.deltaInclV, "lead:", cells.leadV)
+	}
+	lpd := "—"
+	if lb.LPDOK {
+		lpd = fmt.Sprintf("%.0f°", lb.LPDDeg)
+	}
+	return chipRow2(targetCols, readout.LabelDeltaIncl, cells.deltaInclV, "lpd:", lpd)
+}
+
+func landBearingLabel(lb sim.LandBeside) string {
+	if !lb.BearingOK {
+		return "—"
+	}
+	return fmt.Sprintf("%.0f°", lb.BearingDeg)
+}
+
+func landMissRow(lb sim.LandBeside, c *spacecraft.Spacecraft) string {
+	aimLabel, aim := "", ""
+	if c != nil && c.Landing != nil && (c.Landing.AimAlongM != 0 || c.Landing.AimAcrossM != 0) {
+		aimLabel, aim = "aim:", targetAimLabel(c.Landing.AimAlongM, c.Landing.AimAcrossM)
+	}
+	return chipRow3(targetCols, "miss:", landMissLabel(lb), "cross:", landCrossLabel(lb), aimLabel, aim)
+}
+
+// landMissLabel reads the impact point along the track: + beyond the site
+// (long), U+2212 short of it; exactly on it has no side, like cross:. A sign,
+// not a word, so cross: keeps the column bearing: starts on at 10 km and up.
+func landMissLabel(lb sim.LandBeside) string {
+	if !lb.MissOK {
+		return "—"
+	}
+	switch {
+	case roundsToZero(lb.MissM):
+	case lb.MissM > 0:
+		return "+" + readout.Distance(lb.MissM)
+	case lb.MissM < 0:
+		return "\u2212" + readout.Distance(-lb.MissM)
+	}
+	return readout.Distance(0)
+}
+
+// landAimLabel spells the landing aim offset: along (+ long, − short), then
+// across when set. The LANDING chip's aim: row and TARGET's share it.
+func landAimLabel(alongM, acrossM float64) string {
+	aim := landMissLabel(sim.LandBeside{MissOK: true, MissM: alongM})
+	if acrossM != 0 {
+		aim += "  " + landCrossLabel(sim.LandBeside{MissOK: true, CrossM: acrossM})
+	}
+	return aim
+}
+
+// targetAimRoom is the cells left on TARGET's third column for the aim value
+// (tier content width less where the value starts). A wider row would grow the
+// box (tierPad) and shift its left edge, which ADR 0051 forbids.
+var targetAimRoom = tierRightWidth - 2 - targetCols.label3 - targetCols.gap3
+
+// targetAimLabel is landAimLabel when it fits the third cell; both axes set and
+// too wide, it shows the along value, or the across value when along is 0
+// (measured at 140x40: "−10 m  10 m R" widens the box).
+func targetAimLabel(alongM, acrossM float64) string {
+	full := landAimLabel(alongM, acrossM)
+	if lipgloss.Width(full) <= targetAimRoom {
+		return full
+	}
+	if alongM != 0 {
+		return landAimLabel(alongM, 0)
+	}
+	return landCrossLabel(sim.LandBeside{MissOK: true, CrossM: acrossM})
+}
+
+// roundsToZero: the value prints as 0 m, so it has no side (round first, then
+// pick the sign: no "\u22120 m").
+func roundsToZero(m float64) bool { return readout.Distance(math.Abs(m)) == readout.Distance(0) }
+
+// planTag marks miss:/cross: that read a planted burn's stop point, not yet flown.
+func planTag(lb sim.LandBeside) string {
+	if lb.Planned {
+		return " (plan)"
+	}
+	return ""
+}
+
+func landCrossLabel(lb sim.LandBeside) string {
+	if !lb.MissOK {
+		return "—"
+	}
+	switch {
+	case roundsToZero(lb.CrossM):
+	case lb.CrossM > 0:
+		return readout.Distance(lb.CrossM) + " R" + planTag(lb)
+	case lb.CrossM < 0:
+		return readout.Distance(-lb.CrossM) + " L" + planTag(lb)
+	}
+	return readout.Distance(0) + planTag(lb)
 }

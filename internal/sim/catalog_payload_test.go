@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jasonfen/terminal-space-program/internal/missions"
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
 )
 
@@ -68,6 +69,47 @@ func TestSpawnComsatCarrierComposite(t *testing.T) {
 	second := w.Crafts[len(w.Crafts)-1].Name
 	if first == second {
 		t.Errorf("two deployed comsats share the name %q — they must be uniquely numbered", first)
+	}
+}
+
+// ADR 0065 S1: three Y presses off a Lunar Relay Carrier x3 name the relays
+// Lunar Relay-1..3, the carrier stays active, and the relay antenna reaches a
+// dish from apolune at lunar apogee (422,909 km), which the 5,000 km Starlink
+// antenna cannot.
+func TestSpawnLunarRelayCarrierDeploys(t *testing.T) {
+	w, err := NewWorld()
+	if err != nil {
+		t.Fatalf("NewWorld: %v", err)
+	}
+	c, err := w.SpawnCraft(SpawnSpec{LoadoutID: "Lunar-Relay-Carrier-3", ParentBodyID: "earth", AltitudeM: 500e3})
+	if err != nil {
+		t.Fatalf("SpawnCraft: %v", err)
+	}
+	carrierIdx := w.ActiveCraftIdx
+	for i, want := range []string{"Lunar Relay-1", "Lunar Relay-2", "Lunar Relay-3"} {
+		if !w.Deploy(w.ActiveCraftIdx) {
+			t.Fatalf("Deploy %d returned false", i+1)
+		}
+		if got := w.Crafts[len(w.Crafts)-1].Name; got != want {
+			t.Errorf("deploy %d name = %q, want %q", i+1, got, want)
+		}
+		if w.Crafts[carrierIdx] != c || w.ActiveCraftIdx != carrierIdx {
+			t.Errorf("deploy %d: carrier is no longer the active craft", i+1)
+		}
+	}
+	deploys := 0
+	for _, a := range w.recentActions {
+		if a == missions.ActionDeploy {
+			deploys++
+		}
+	}
+	if deploys != 3 {
+		t.Errorf("deploy recorded %d times, want 3 (the rung's first objective reads it)", deploys)
+	}
+	const apoluneToDishM = 422_909e3
+	rel := w.Crafts[len(w.Crafts)-1].AntennaRangeM
+	if r := commLinkRangeM(rel, 5e9); r <= apoluneToDishM {
+		t.Errorf("relay antenna %g m links a dish at %.4g m, want > %.4g", rel, r, apoluneToDishM)
 	}
 }
 

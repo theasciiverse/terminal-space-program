@@ -29,8 +29,29 @@ func TestControlsDocNamesBatchRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"| `batch` | U releases a stack of payloads at once; [t] steps over it as one stop. About 30 vessels per player keeps the map quick |",
-		"a released batch is one stop (its nearest member); `j` then `enter` picks a particular one",
+		"| `batch` | U releases a stack of payloads at once; it is one row in the target menu. About 30 vessels per player keeps the map quick |",
+		"a released batch is one row (its nearest member)",
+		// ADR 0066 S2: the target menu rows and the quick start.
+		"| `t` / `T` | Open the target menu / clear your target. The menu lists VESSELS, SITES on this body, PARTNERS and BODIES",
+		"| `r` / `d` (target menu) |",
+		"| `+` / `-` (target menu) | On a flag you own: `+` adds an LZ (nine at most)",
+		"| `←` / `→` (target menu) | On a site with more than one LZ: choose which, `auto` then `LZ-1` up.",
+		// ADR 0066 S3: the y card and the flag and wreck markers.
+		"| `F3` | **Surface marks** card: show or hide landed vessels (`v`), flags (`f`), wrecks (`w`), ships (`s`), partners' marks (`p`) and coverage now (`c`)",
+		"| `▬` | a drone ship, coloured like a flag (`F3` hides them) |",
+		"| `⚑` | a flag: where a vessel touched down",
+		"| `☠` | a wreck: where a vessel crashed",
+		// ADR 0066 S9: the COVERAGE notice follows the target; the overlay row.
+		"| `COVERAGE` | The notice for the site or landed vessel you aimed at, or for the lunar coverage rung",
+		"tinted green where the ground is linked this instant (`F3` `c` switches it off)",
+		"Press `t` twice to target the Moon",
+		"| `eng:` | ENGINE's TWR row, during the landing burn: engines lit of the stage's nine, `3/9` (`1/9` on a one-engine landing) |",
+		"| `DRY T-` | ENGINE's badge on a stage with a ship set while no landing works on the climb: time to an empty tank |",
+		"`DRY T-` to an empty tank while no landing works",
+		"(`DRY T-` instead while no landing works)",
+		"| `➤` | your vessel, in yellow (or your theme's craftmarker colour); other vessels and ghosts dim grey |",
+		"| `recover:` ship auto | Falcon Heavy core's default: starts 250 km out, then stays under the core's fall until the cutoff; `Enter` types a km |",
+		"| `recover:` heavy | Falcon Heavy: boosters set to recover, the core holds 60 % (auto) until BECO; moving the core throttle ends it |",
 	} {
 		if !strings.Contains(string(doc), want) {
 			t.Errorf("docs/controls.md lacks %q", want)
@@ -83,6 +104,59 @@ func TestControlsDocUndockRowsAreCurrent(t *testing.T) {
 	for _, stale := range []string{"0.15 m/s", "clears 100 m"} {
 		if strings.Contains(string(doc), stale) {
 			t.Errorf("docs/controls.md still says %q", stale)
+		}
+	}
+}
+
+// TestControlsDocNamesApsisWarpButton: docs/controls.md mirrors F1's
+// MOUSE row for the » after NAVIGATION's Ap / Pe.
+func TestControlsDocNamesApsisWarpButton(t *testing.T) {
+	doc, err := os.ReadFile("../../docs/controls.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"| `»` after `Ap` / `Pe` (NAVIGATION) | Warp to 30 s before that apsis",
+		"| `alt+g` | Warp to 30 s before the nearer apsis",
+		"On an open chute `space` cuts it, for good",
+		"| `alt+s` | Reset the camera to the whole system",
+		"| ground | Coasting into the ground (engine off, periapsis below the surface), warp glides down",
+	} {
+		if !strings.Contains(string(doc), want) {
+			t.Errorf("docs/controls.md lacks %q", want)
+		}
+	}
+}
+
+// TestControlsDocNamesBrakeCueWarp (fix I): the G row says it warps to the
+// brake cue on a descent. New function: no existing controls.md pin covers G.
+func TestControlsDocNamesBrakeCueWarp(t *testing.T) {
+	doc, err := os.ReadFile("../../docs/controls.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "warps to 30 s before the brake cue"; !strings.Contains(string(doc), want) {
+		t.Errorf("docs/controls.md lacks %q", want)
+	}
+}
+
+// TestControlsDocNamesLookRow (ADR 0072 decision 2): the F8 row names all three
+// looks, says the look is the player's own, and what boxes on screen mean.
+// A new controls.md row gets its own pin (repo convention), scoped to the row.
+func TestControlsDocNamesLookRow(t *testing.T) {
+	doc, err := os.ReadFile("../../docs/controls.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := ""
+	for _, ln := range strings.Split(string(doc), "\n") {
+		if strings.HasPrefix(ln, "| `F8` |") {
+			row = ln
+		}
+	}
+	for _, want := range []string{"| `F8` | Look:", "solid coarse", "solid fine", "Your own", "hulls", "navball", "press `F8` again", "Cascadia Mono"} {
+		if !strings.Contains(row, want) {
+			t.Errorf("docs/controls.md F8 row lacks %q", want)
 		}
 	}
 }

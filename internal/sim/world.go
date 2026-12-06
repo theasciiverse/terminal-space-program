@@ -1,6 +1,8 @@
 package sim
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"time"
@@ -47,6 +49,19 @@ type World struct {
 	// (ADR 0059 decision 7), so nextCraftName never reuses a number after its
 	// vessel leaves the slate. Persisted; nil primes from the slate on first use.
 	NameCounters map[string]uint64
+
+	// Sites are your own surface sites (ADR 0066): flags planted on a soft
+	// touchdown, wrecks on a crash. Persisted (schema v21). NextSiteID is the
+	// monotonic id source, never reused.
+	Sites      []Site
+	NextSiteID uint64
+	// SaveID names this game across saves and loads (#891): the site ledger keys
+	// ids per save, so it must tell one save's flag 1 from another's. Random,
+	// persisted; empty only on a World built by hand.
+	SaveID string
+	// PartnerSites are other players' sites from the session ledger (ADR 0066
+	// decision 5), rebuilt each refreshSession; transient, never saved.
+	PartnerSites []PartnerSite
 
 	// NextNodeID is the monotonic source of stable ManeuverNode.IDs
 	// (v0.16 / ADR 0016). Stamped onto each node as it is planted; never
@@ -136,6 +151,12 @@ type World struct {
 	// per-tick, per-craft, app.go-drained contract as
 	// PendingBurnFiredEvents.
 	PendingBurnFinishedEvents []BurnFinishedEvent
+	// PendingLandingEvents queues the landing autopilot's touchdowns, out-of-reach
+	// landings and crashes for app.go's Event Flash (ADR 0067 decision 5).
+	PendingLandingEvents []LandingEvent
+	// PendingRecoveryEvents queues a dropped stage that could not be sent home
+	// (ADR 0069 decision 12): the refusal N gave. Drained by app.go like the rest.
+	PendingRecoveryEvents []RecoveryEvent
 
 	// PendingRaiseEvents queues the commanded raise's end-of-order Event
 	// Flashes (ADR 0059 decision 4: complete, argon exhausted, stopped).
@@ -157,6 +178,26 @@ type World struct {
 	// lwCache is the pad Launch Window solver's cache (launch_window.go).
 	// Transient: rebuilt lazily, never persisted.
 	lwCache launchWindowCache
+	// deorbitCache memoises the stop-point forecasts TARGET's miss:/cross: read
+	// (deorbit.go).
+	deorbitCache deorbitCache
+	// impactCache memoises LandBesideReading's free-fall forecast (site_readouts.go).
+	impactCache impactCache
+	// apRT: the landing autopilot's transient per-vessel cue cache (ADR 0067);
+	// lastSimDelta is the sim step of the tick in progress, for its light test.
+	apRT            map[uint64]*apRuntime
+	recRT           map[uint64]*recoveryRuntime // the cutoff solver's per-vessel state (recovery.go)
+	noShipFollow    bool                        // test hook: a ship stays where it was stationed, to replay a fixture fitted before #998
+	recoverySolves  int                         // reserve solves actually run, for the count test
+	aimEvals        int                         // aimOffset flights run, for the cost test (R5)
+	shortfalls      map[shortfallKey]error      // refused N presses already searched (deorbit.go)
+	skipShortfall   bool                        // set while the drop presses N: no need search
+	boostRising     bool                        // the cutoff's aim has needed the full scan: windowed solves (deorbit.go)
+	boostRisingSeen bool                        // set by a solve that fell through to it
+	boostWarmDV     float64                     // the cutoff's last root, the next solve's start (0: cold); recovery.go
+	navErrorOff     bool                        // test seam: no computer's-site error, so geometry guards read the site itself
+	lastSimDelta    time.Duration
+	impactSolves    int // forecasts actually run, for the hit-count test
 
 	// planChain memoises the HUD's chained node walk (plan_chain.go).
 	planChain planChainCache
@@ -192,6 +233,8 @@ type World struct {
 	// hint chip (ADR 0043) — see proximity.go. Session state; never
 	// persisted, and its zero value is the correct cold start.
 	proxHint proximityHint
+	// landTrack is the landing view's latched right-hand axis (ADR 0067 S3).
+	landTrack landTrack
 
 	// navAuto is the edge memory behind the automatic navball-frame
 	// switches (#601, nav_auto.go). Transient: never saved.
@@ -484,6 +527,9 @@ type World struct {
 	// CanCommandCraft + coverage objectives + the comms HUD. Transient.
 	CommGraph *CommGraph
 
+	// siteCov is the SiteCoverage memo (ADR 0065 decision 4). Transient.
+	siteCov siteCovMemo
+
 	// stagedThisSession latches once the player decouples a stage; it
 	// feeds the mission evaluator's outcome context (ADR 0025). Session
 	// scoped (not persisted) — outcome objectives that need it land in a
@@ -559,6 +605,7 @@ type World struct {
 	// RecordingWindowDays are set by the caller (tui/serve) before
 	// OpenActiveRecording; SetActiveCraftIdx swaps the file under the dir.
 	Recording           *recorder.Recording
+	recBg               map[uint64]*recSlot // fix K: background vessels' open files, by vessel ID
 	RecordingsDir       string
 	RecordingWindowDays int
 	// GameFolder names this game's folder under the recordings dir (v0.63.3;
@@ -570,8 +617,10 @@ type World struct {
 	RecordingFault string
 	recFaulted     bool
 	rec            recState
-	recMarker  string          // row written first time each vessel's file opens
-	recMarked  map[uint64]bool // vessels whose file already got the marker
+	recMarker      string          // row written first time each vessel's file opens
+	recMarked      map[uint64]bool // vessels whose file already got the marker
+	recPending     []pendingRow    // SITE trim/aim rows waiting for the post-press readout
+	recReset       bool            // the next RecordInputChanges is a `|` reset
 }
 
 // trailSample captures the craft's position in its primary's frame at
@@ -623,6 +672,7 @@ func NewWorld() (*World, error) {
 		SystemIdx: 0,
 		Clock:     NewClock(bodies.J2000, 50*time.Millisecond),
 		ViewTilt:  DefaultViewTilt(),
+		SaveID:    NewSaveID(),
 	}
 	w.Calculator = orbital.ForSystem(w.System())
 
@@ -688,14 +738,7 @@ func (w *World) CycleActiveCraft(delta int) {
 	if idx < 0 {
 		idx += n
 	}
-	w.SetActiveCraftIdx(idx)
-	// Engine state is per-active-craft in v0.8.1 (planted nodes,
-	// manual burn, attitude all live on World as "what the active
-	// craft is doing"). Cycling resets the live RCS-or-main mode
-	// so the new active craft starts in a known state. Manual burn
-	// is dropped since it was tied to the prior active craft's
-	// engine.
-	w.StopManualBurn()
+	w.SetActiveCraftIdx(idx) // a hand burn lives on its vessel and keeps burning (playtest 2026-11-12)
 }
 
 // SwitchToCraftIdx jumps control directly to the craft at idx
@@ -703,15 +746,12 @@ func (w *World) CycleActiveCraft(delta int) {
 // 0..8). Unlike CycleActiveCraft it does not wrap: a slot key with
 // no craft behind it (idx ≥ len(Crafts)) or a request for the
 // already-active craft is a no-op. Returns true only when the
-// active craft actually changed. Mirrors CycleActiveCraft's
-// StopManualBurn so the newly-selected craft starts in a known
-// engine state. v0.12.0+.
+// active craft actually changed. v0.12.0+.
 func (w *World) SwitchToCraftIdx(idx int) bool {
 	if idx < 0 || idx >= len(w.Crafts) || idx == w.ActiveCraftIdx {
 		return false
 	}
 	w.SetActiveCraftIdx(idx)
-	w.StopManualBurn()
 	return true
 }
 
@@ -719,9 +759,10 @@ func (w *World) SwitchToCraftIdx(idx int) bool {
 // per-craft Target so each vessel keeps its own target binding
 // across switches (v0.9.3 polish). Outgoing's live `w.Target`
 // is checkpointed onto the outgoing craft, then `w.Target` is
-// reloaded from the incoming craft's stored Target. NavMode is
-// not yet per-craft (acceptable scope cap; revisit if NavMode
-// drift across switches becomes friction).
+// reloaded from the incoming craft's stored Target. NavMode follows
+// the same rule through Spacecraft.NavFrame (ADR 0067 P22): World.NavMode
+// is the active vessel's live frame, stored on switch-away and restored
+// (then reconciled) on switch-to.
 //
 // Caller is responsible for bounds-checking idx against
 // len(Crafts); out-of-range idx is treated as "no checkpoint, no
@@ -735,6 +776,10 @@ func (w *World) SetActiveCraftIdx(idx int) {
 	if w.ActiveCraftIdx >= 0 && w.ActiveCraftIdx < len(w.Crafts) {
 		if outgoing := w.Crafts[w.ActiveCraftIdx]; outgoing != nil {
 			outgoing.Target = w.Target
+			outgoing.NavFrame = int(w.NavMode)
+			if idx != w.ActiveCraftIdx {
+				outgoing.LeftInLaunchView = w.ViewMode == ViewLaunch
+			}
 			// Review LOW 59: the standing dry-throttle order belongs to the
 			// vessel being flown; walking away drops it (nothing on screen
 			// shows it on a non-active vessel, and a later space press
@@ -759,6 +804,7 @@ func (w *World) SetActiveCraftIdx(idx int) {
 				w.ResetFocus()
 			}
 			w.Target = incoming.Target
+			w.NavMode = NavMode(incoming.NavFrame)
 			w.reconcileNavMode()
 			return
 		}
@@ -953,6 +999,7 @@ func (w *World) CraftInertial() orbital.Vec3 {
 // sub-step is < 1/100th of the current orbital period.
 func (w *World) Tick() {
 	if w.Clock.Paused {
+		w.flushPendingRows() // a press while paused is stamped now, not at the first tick after resume
 		return
 	}
 
@@ -991,6 +1038,7 @@ func (w *World) Tick() {
 			}
 		}
 	}
+	w.lastSimDelta = simDelta
 	w.Clock.SimTime = w.Clock.SimTime.Add(simDelta)
 	// v0.8.5.7+: advance RotationTime alongside SimTime, capped at
 	// RotationCapWarp so visible rotation stays smooth even at warp
@@ -1298,6 +1346,10 @@ func (w *World) missionEvalContext() missions.EvalContext {
 		TargetIsCraft:     w.Target.Kind == spacecraft.TargetCraft,
 		HasOverBudgetNode: activeCraftHasOverBudgetNode(c),
 		OnPad:             c.OnPad,
+		SiteCoverage: func(pid string, lat, lon, lapS, stepS float64) (float64, bool) {
+			m, ok := w.SiteCoverage(pid, lat, lon, lapS, stepS)
+			return m.Fraction(), ok
+		},
 	}
 	// v0.23 / ADR 0027: project the CommNet graph down for coverage
 	// objectives (the missions package never imports sim).
@@ -1356,7 +1408,9 @@ func activeCraftHasOverBudgetNode(c *spacecraft.Spacecraft) bool {
 // 0027). Factored out of missionEvalContext (which feeds the
 // relay_coverage evaluator) so the MISSION chip's live "relays online N/3"
 // row (#426) reads the exact same count rather than re-deriving it. Returns
-// 0 before the first CommGraph build.
+// 0 before the first CommGraph build. Own slate only: a partner's relay (a
+// ghost, ADR 0066 decision 13) carries traffic in the graph but is never
+// counted here, so Relay Constellation still counts your own relays.
 func (w *World) ConnectedRelayCount() int {
 	if w.CommGraph == nil {
 		return 0
@@ -1686,6 +1740,17 @@ func (w *World) clampedWarp() float64 {
 	if w.AnyCraftThrusting() && selected > burnWarpCap {
 		selected = burnWarpCap
 	}
+	// N1: a ship pick's reserve solves must land inside a closing window that can
+	// be shorter than ten sim seconds.
+	if cap := w.recoveryWarpCap(); cap > 0 && selected > cap {
+		selected = cap
+	}
+	// ADR 0067 decision 5: a landing autopilot flying its brake or descent
+	// caps warp as a planted burn does, thrusting or not this tick; one still
+	// coasting to its cue glides warp down so a tick cannot step past it.
+	if lim, ok := w.landingAutopilotWarpLimit(); ok && selected > lim {
+		selected = lim
+	}
 	// ADR 0053 decision 8: the same cap inside DockingDistM of another
 	// non-debris hull, so two hulls cannot alias through each other
 	// between ticks (bump.go).
@@ -1713,11 +1778,37 @@ func (w *World) clampedWarp() float64 {
 	// deploy window (auto-deploy missed) or inflate the canopy in one
 	// giant integration step (instant-inflation overshoot). Keeps the
 	// per-tick sub-steps fine enough for the deploy check to resolve.
-	if selected > 10 && w.anyCraftChuteLive() {
-		selected = 10
-	}
 	if selected > atmosphereWarpCap && w.anyCraftInAtmosphere() {
 		selected = atmosphereWarpCap
+	}
+	// Ground approach (2026-11-03): an LM falling into the Moon took one
+	// 107 s tick at 2145x once its throttle cut lifted the burn cap. On a
+	// free-fall path into the ground, warp glides down like the node
+	// approach and hands over 1x autoWarpLeadTime before impact.
+	if tImp, ok := w.groundImpactIn(); ok {
+		lead := autoWarpLeadTime.Seconds()
+		if inAtmosphere(w.ActiveCraft()) {
+			lead = airGroundLeadSec // the bound is a floor on the fall time, not a conic guess
+		}
+		maxGroundWarp := (tImp - lead) / (approachClampSubsteps * w.Clock.BaseStep.Seconds())
+		if maxGroundWarp < 1 {
+			maxGroundWarp = 1
+		}
+		if selected > maxGroundWarp {
+			selected = maxGroundWarp
+		}
+	}
+	// Air approach: a path that dips into the air coasts on the sub-step
+	// loop, not the analytic Kepler step (drag breaks the conic), so warp
+	// glides to 1x autoWarpLeadTime before the cutoff, as for the ground.
+	if tAir, ok := airEntryIn(w.ActiveCraft()); ok {
+		maxAirWarp := (tAir - airEntryLeadSec) / (approachClampSubsteps * w.Clock.BaseStep.Seconds())
+		if maxAirWarp < 1 {
+			maxAirWarp = 1
+		}
+		if selected > maxAirWarp {
+			selected = maxAirWarp
+		}
 	}
 	// v0.8.6.x+: upcoming-node approach clamp. At 100000× warp one
 	// tick advances 5000 s of sim time, so a planted node 30 s out
@@ -1859,41 +1950,108 @@ func (w *World) AnyCraftThrusting() bool {
 	return false
 }
 
-// anyCraftChuteLive reports whether any craft has an armed or deployed
-// parachute while inside its primary's atmosphere. v0.12 Slice 3 (ADR
-// 0008): drives the chute-descent warp clamp in clampedWarp. High warp
-// lets a single tick span a large sim-time leap; for a chute craft that
-// means the integrator can step clean across the q deploy window
-// (auto-deploy missed → crash undeployed) or inflate the canopy in one
-// giant step (the instant-inflation overshoot ADR 0008 banked). Walking
-// all crafts mirrors the burn cap (a passive chute craft descending while
-// the player flies another still needs fine sub-steps).
-func (w *World) anyCraftChuteLive() bool {
-	for _, c := range w.Crafts {
-		if c == nil || c.ChuteState == spacecraft.ChuteStowed {
-			continue
-		}
-		atm := c.Primary.Atmosphere
-		if atm == nil {
-			continue
-		}
-		if c.Altitude() < atm.CutoffAltitude {
-			return true
-		}
-	}
-	return false
-}
-
 // atmosphereWarpCap and atmosphereMaxStepSec keep an entry integrable. The
 // sub-step is period/100, which on a lunar return (period ~20 days) is one
 // huge step per tick: at 1000x a single 50 s step dove from 94 km into dense
 // air and crashed a CSM at 528 km/s. Inside the atmosphere each step is at
 // most 0.5 s (the 10x step entries already flew), and warp stops at 1000x so
 // that stays within the 1024 sub-steps a tick allows.
+// airGroundLeadSec is the 1x hand-over before touchdown inside the air, where
+// groundImpactIn is airFallBound's floor on the fall rather than a conic.
+const airGroundLeadSec = 5.0
+
+// airEntryLeadSec is the 1x hand-over before the cutoff. The crossing tick must
+// be a fine one (the step before it is analytic and carries no drag), but the
+// glide shape (warp falls with the time left) reaches 1x in a few real seconds
+// whatever the lead, so it need not be autoWarpLeadTime.
+const airEntryLeadSec = 1.0
+
 const (
 	atmosphereWarpCap    = 1000.0
 	atmosphereMaxStepSec = 0.5
 )
+
+// groundImpactIn is the sim-seconds until the active vessel's free-fall path
+// meets its primary's surface. ok=false when the path never does (periapsis
+// above the surface, or climbing away on an open path), and while it is
+// landed, crashed or thrusting (the burn cap governs a burn). A closed path
+// is timed on its conic; an open one gets a lower bound, falling straight
+// down at surface gravity.
+func (w *World) groundImpactIn() (float64, bool) {
+	c := w.ActiveCraft()
+	if c == nil {
+		return 0, false
+	}
+	t, ok := timeToRadius(c, c.Primary.RadiusMeters())
+	if ok && inAtmosphere(c) {
+		// Drag breaks the drag-free conic: it says a canopy lands in 18 s that
+		// takes 225 s. Inside the air the fall is no faster than max(speed,
+		// terminal speed), so alt over that bounds the time from below.
+		if b := airFallBound(c, c.Altitude(), physics.AirRelativeVelocity(c.State.R, c.State.V, c.Primary).Norm()); b > t {
+			t = b
+		}
+	}
+	return t, ok
+}
+
+// airFallBound is a lower bound on the seconds a vessel at alt metres, moving
+// vRel m/s through the air, needs to reach the ground: the air only gets
+// denser below, so its speed stays under max(vRel, terminal speed here).
+// O(1), unlike the descent forecast (a 20000-step integration per call).
+func airFallBound(c *spacecraft.Spacecraft, alt, vRel float64) float64 {
+	v := vRel
+	rho := physics.AtmosphericDensity(c.Primary, alt)
+	if bc := c.EffectiveBallisticCoefficient(); rho > 0 && bc > 0 {
+		r := c.State.R.Norm()
+		if vt := math.Sqrt(c.Primary.GravitationalParameter() / (r * r) / (0.5 * rho * bc)); vt > v {
+			v = vt
+		}
+	}
+	if v <= 0 {
+		return math.Inf(1)
+	}
+	return alt / v
+}
+
+// airEntryIn is groundImpactIn for the top of the air: sim-seconds until a
+// vessel's free-fall path first drops to its primary's atmosphere cutoff.
+// ok=false on an airless body, and once it is already inside.
+func airEntryIn(c *spacecraft.Spacecraft) (float64, bool) {
+	if c == nil || c.Primary.Atmosphere == nil {
+		return 0, false
+	}
+	return timeToRadius(c, c.Primary.RadiusMeters()+c.Primary.Atmosphere.CutoffAltitude)
+}
+
+func timeToRadius(c *spacecraft.Spacecraft, R float64) (float64, bool) {
+	if c.Landed || c.Crashed || c.ActiveBurn != nil || c.ManualBurn != nil {
+		return 0, false
+	}
+	mu := c.Primary.GravitationalParameter()
+	r := c.State.R.Norm()
+	if mu <= 0 || R <= 0 || r <= R {
+		return 0, false
+	}
+	el := orbital.ElementsFromState(c.State.R, c.State.V, mu)
+	if el.Periapsis() >= R {
+		return 0, false
+	}
+	climb := c.State.V.Dot(c.State.R) / r
+	if el.E >= 1 {
+		if climb >= 0 {
+			return 0, false
+		}
+		g := mu / (R * R)
+		return (climb + math.Sqrt(climb*climb+2*g*(r-R))) / g, true
+	}
+	// The descending crossing of r = R: ν in (π, 2π).
+	p := el.A * (1 - el.E*el.E)
+	cosNu := math.Max(-1, math.Min(1, (p/R-1)/el.E))
+	nuHit := 2*math.Pi - math.Acos(cosNu)
+	nu := orbital.TrueAnomalyFromState(c.State.R, c.State.V, mu, el)
+	t := orbital.TimeToTrueAnomaly(nu, nuHit, el.A, el.E, mu)
+	return t, t >= 0 && !math.IsNaN(t)
+}
 
 // inAtmosphere: c is flying below its primary's atmosphere cutoff.
 func inAtmosphere(c *spacecraft.Spacecraft) bool {
@@ -1937,6 +2095,12 @@ var liveSOIShortcut = true
 // Multi-craft (v0.8.1+): each craft is integrated independently via
 // this helper. Tick loops over Crafts.
 func (w *World) integrateOneCraft(c *spacecraft.Spacecraft, simDelta time.Duration) {
+	c.SetAmbient(physics.PressureRatio(c.Primary, c.Altitude())) // ADR 0070: engine Isp at this air
+	c.OnSuperDraco(func() { w.integrateOneCraftOn(c, simDelta) })
+	w.recoveryCutoff(c, simDelta) // ADR 0069 decision 15
+}
+
+func (w *World) integrateOneCraftOn(c *spacecraft.Spacecraft, simDelta time.Duration) {
 	// v0.9.2+: Landed craft bypass normal integration. They co-rotate
 	// with the primary's surface — R rotates about world +Z by ω·dt
 	// per tick, V is recomputed as ω × R. No gravity, no drag, no
@@ -1964,6 +2128,7 @@ func (w *World) integrateOneCraft(c *spacecraft.Spacecraft, simDelta time.Durati
 	// Cleared only by end-flight removal (`[E]`), which deletes the
 	// vessel from the world rather than reviving it.
 	if c.Crashed {
+		w.pinCrashed(c)
 		return
 	}
 	mu := c.Primary.GravitationalParameter()
@@ -2013,6 +2178,13 @@ func (w *World) integrateOneCraft(c *spacecraft.Spacecraft, simDelta time.Durati
 	}
 	if inAtmosphere(c) && maxStep > atmosphereMaxStepSec {
 		maxStep = atmosphereMaxStepSec
+	}
+	// A thrusting tick steps at most the 1x tick: the thrust acceleration is
+	// held at the step's start mass, so a 0.5 s step at 10x burned 0.5 % more
+	// propellant for the same dv than twenty 0.05 s steps, and the lighter
+	// vessel then flew a different entry (48 m at the stop point).
+	if base := w.Clock.BaseStep.Seconds(); (c.ActiveBurn != nil || c.ManualBurn != nil) && base > 0 && maxStep > base {
+		maxStep = base
 	}
 	nSteps := int(math.Ceil(secs / maxStep))
 	if nSteps < 1 {
@@ -2068,9 +2240,27 @@ func (w *World) integrateOneCraft(c *spacecraft.Spacecraft, simDelta time.Durati
 			// (re-bound after each SOI rebase below by the loop var
 			// capture). Zero drag automatically when the primary has
 			// no atmosphere or the craft is above cutoff.
-			c.State = physics.StepVerletWithAccel(c.State, mu, dt, func(r, v orbital.Vec3) orbital.Vec3 {
-				return physics.DragAccel(r, v, c.Primary, bc)
-			})
+			drag := func(b float64) func(physics.StateVector, float64) physics.StateVector {
+				return func(s physics.StateVector, h float64) physics.StateVector {
+					return physics.StepDragSafe(s, h, c.Primary, b, func(s physics.StateVector, h float64) physics.StateVector {
+						return physics.StepVerletWithAccel(s, mu, h, func(r, v orbital.Vec3) orbital.Vec3 {
+							return physics.DragAccel(r, v, c.Primary, b)
+						})
+					})
+				}
+			}
+			tau, mid, open := 0.0, c.State, false
+			if c.ChuteState == spacecraft.ChuteArmed && c.Primary.Atmosphere != nil {
+				tau, mid, open = chuteOpeningWithin(c.State, dt, c.Primary.RadiusMeters(), drag(bc))
+			}
+			if open {
+				c.State = mid // the canopy opens where the path crosses ChuteOpenAltM, not at the end of the step
+				c.ChuteState = spacecraft.ChuteDeployed
+				bc = c.EffectiveBallisticCoefficient()
+				c.State = drag(bc)(c.State, dt-tau)
+			} else {
+				c.State = drag(bc)(c.State, dt)
+			}
 		}
 		// v0.8.5: halt sub-stepping at surface contact. Without this,
 		// a craft that aerobrakes past altitude 0 keeps falling toward
@@ -2082,9 +2272,9 @@ func (w *World) integrateOneCraft(c *spacecraft.Spacecraft, simDelta time.Durati
 		// the physics package stays predicate-free and the sub-craft-
 		// point inverse projection has access to the live sim clock.
 		if clamped, hit := physics.ClampToSurface(c.State, c.Primary); hit {
-			outcome, lat, lon := classifySurfaceArrival(c, c.State.R, c.State.V, clock)
-			impactMS := physics.AirRelativeVelocity(c.State.R, c.State.V, c.Primary).Norm() // vs the ground, not the spin
-			applySurfaceArrival(c, clamped, outcome, lat, lon)
+			outcome, lat, lon := classifySurfaceArrival(c, c.State.R, c.State.V, clock.Add(stepDur)) // contact is at the END of this sub-step
+			impactMS := physics.AirRelativeVelocity(c.State.R, c.State.V, c.Primary).Norm()          // vs the ground, not the spin
+			w.applySurfaceArrival(c, clamped, outcome, lat, lon)
 			w.recordSurface(c, impactMS, lat, lon)
 			// The Landed/Crashed early returns above skip the burn
 			// teardown below, so end any burn here or it pins warp at
@@ -2354,6 +2544,9 @@ func (w *World) TrimNoseDownDeg(c *spacecraft.Spacecraft) float64 {
 // craft is pinned to it. v0.10.0+.
 func (w *World) commandedDirFor(c *spacecraft.Spacecraft) orbital.Vec3 {
 	mode, rT, vT, aT, planeRad, burnDir := w.attitudeContext(c)
+	if c.ActiveBurn != nil { // a planted burn flies its node's direction, no trims (#1037)
+		return c.BurnDirectionPlantedAtt(mode, rT, vT, aT, planeRad, burnDir)
+	}
 	return c.BurnDirectionForBurnAtt(mode, rT, vT, aT, planeRad, burnDir)
 }
 
@@ -2419,7 +2612,9 @@ func (w *World) stepThrust(c *spacecraft.Spacecraft, mu, dt float64) {
 		// them. Under InstantSAS thrust along the resolved commanded
 		// direction (recomputed per tick — ample for a short burn).
 		thrustFn = c.ThrustAccelFnFixedDir(
-			c.BurnDirectionForBurnAtt(mode, rT, vT, aT, planeRad, burnDir), mu, throttle)
+			c.BurnDirectionPlantedAtt(mode, rT, vT, aT, planeRad, burnDir), mu, throttle)
+	case w.InstantSAS && c.ActiveBurn != nil:
+		thrustFn = c.ThrustAccelFnPlantedAtt(mode, mu, throttle, rT, vT, aT) // #1037: no trims
 	case w.InstantSAS:
 		thrustFn = c.ThrustAccelFnAtWithTargetAtt(mode, mu, throttle, rT, vT, aT)
 	default:
@@ -2454,10 +2649,14 @@ func (w *World) stepThrust(c *spacecraft.Spacecraft, mu, dt float64) {
 			}
 		}
 	}
-	c.State = physics.StepRK4(c.State, thrustDt, accelFn, 0)
+	c.State = physics.StepDragSafe(c.State, thrustDt, primary, bc, func(s physics.StateVector, h float64) physics.StateVector {
+		return physics.StepRK4(s, h, accelFn, 0)
+	})
 	if coastDt := dt - thrustDt; coastDt > 0 {
-		c.State = physics.StepVerletWithAccel(c.State, mu, coastDt, func(r, v orbital.Vec3) orbital.Vec3 {
-			return physics.DragAccel(r, v, primary, bc)
+		c.State = physics.StepDragSafe(c.State, coastDt, primary, bc, func(s physics.StateVector, h float64) physics.StateVector {
+			return physics.StepVerletWithAccel(s, mu, h, func(r, v orbital.Vec3) orbital.Vec3 {
+				return physics.DragAccel(r, v, primary, bc)
+			})
 		})
 	}
 
@@ -2544,7 +2743,14 @@ func (w *World) canKeplerStep(c *spacecraft.Spacecraft, simDelta time.Duration) 
 	if base <= 0 || simDelta.Seconds() <= base {
 		return false
 	}
-	return canKeplerStepState(c.State, c.Primary.GravitationalParameter(), c.Primary)
+	if canKeplerStepState(c.State, c.Primary.GravitationalParameter(), c.Primary) {
+		return true
+	}
+	// A coast whose path dips into the air is exact (no drag above the
+	// cutoff) until it gets there: stay analytic while the tick ends short of
+	// the cutoff, else period/100 Verlet steps drift the entry point.
+	tAir, ok := airEntryIn(c)
+	return ok && tAir > 2*simDelta.Seconds()
 }
 
 // canKeplerStepState is the orbital-geometry half of canKeplerStep,
@@ -2658,7 +2864,8 @@ func (w *World) chunkedSOIStep(c *spacecraft.Spacecraft, secs float64, step func
 		// rather than double-stepping from the partial advance.
 		if el := orbital.ElementsFromState(c.State.R, c.State.V, mu); el.E < 1 && el.A > 0 {
 			periAlt := el.A*(1-el.E) - c.Primary.RadiusMeters()
-			if periAlt < 0 {
+			// An air body's path still short of the cutoff is exact (canKeplerStep).
+			if tAir, inAir := airEntryIn(c); periAlt < 0 && !(inAir && tAir > 2*secs) {
 				c.State = entryState
 				c.Primary = entryPrimary
 				return false
@@ -2820,4 +3027,11 @@ func bodyVelocityIn(sys bodies.System, calc orbital.Calculator, b bodies.Celesti
 		return vRel
 	}
 	return bodyVelocityIn(sys, calc, *parent, t).Add(vRel)
+}
+
+// NewSaveID returns a fresh random World.SaveID.
+func NewSaveID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }

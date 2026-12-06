@@ -2650,3 +2650,124 @@ func TestNudgeInertialHoldRotatesTheHeldNose(t *testing.T) {
 		t.Errorf("nose did not settle on the held direction (dot %.9f)", d)
 	}
 }
+
+// #1013 / #996: the lead sized from the lit stage alone can plant a Moon
+// departure that starts before now when the real burn crosses a staging
+// and the window is minutes away. PlanTransfer replans once with the lead
+// the real burn needs, so the committed departure never starts in the past.
+//
+// Fixture: a Comsat Carrier at 300 km whose NTR tug is nearly dry (300 kg)
+// over a 5 kN second stage, 4500 min into the epoch. The first pass plants
+// a 1h34m burn starting ~4m in the past; the replan moves it to the next
+// window ~1h26m out.
+func TestPlanTransferMoonReplansWhenLitStageTooSmall(t *testing.T) {
+	w := mustWorld(t)
+	w.Clock.SimTime = w.Clock.SimTime.Add(4500 * time.Minute)
+	if _, err := w.SpawnCraft(SpawnSpec{LoadoutID: "Comsat-Carrier-3", ParentBodyID: "earth", AltitudeM: 300e3, Inclination: 0}); err != nil {
+		t.Fatalf("SpawnCraft: %v", err)
+	}
+	w.ActiveCraftIdx = len(w.Crafts) - 1
+	c := w.ActiveCraft()
+	c.Stages[0].FuelMass, c.Stages[0].FuelCapacity = 300, 300
+	s := &c.Stages[1]
+	s.FuelMass, s.FuelCapacity, s.Thrust, s.ThrustVac, s.Isp, s.IspVac = 11000, 11000, 5000, 5000, 450, 450
+	c.SyncFields()
+	mi := moonIndex(w)
+	w.SetTargetBody(mi)
+	now := w.Clock.SimTime
+	if _, err := w.PlanTransfer(mi); err != nil {
+		t.Fatalf("PlanTransfer: %v", err)
+	}
+	dep := c.Nodes[0]
+	// Start == now is acceptable: the replan fires on BurnStart().Before(now).
+	if dep.BurnStart().Before(now) {
+		t.Errorf("departure burn starts %v in the past (dur %v): the replan did not run", now.Sub(dep.BurnStart()), dep.Duration)
+	}
+}
+
+// #1013: the heliocentric branch plants its departure at now and ignores
+// the lead floor, so a replan returns the same plan and only burns node
+// IDs. An Earth-to-Mars plan uses exactly one ID per planted node.
+func TestPlanTransferMarsDoesNotReplan(t *testing.T) {
+	w := mustWorld(t)
+	sys := w.System()
+	mars, ok := bodyIndexByID(&sys, "mars")
+	if !ok {
+		t.Fatal("Mars missing from Sol")
+	}
+	w.SetTargetBody(mars)
+	c := w.ActiveCraft()
+	n0, id0 := len(c.Nodes), w.NextNodeID
+	if _, err := w.PlanTransfer(mars); err != nil {
+		t.Fatalf("PlanTransfer(Mars): %v", err)
+	}
+	planted := len(c.Nodes) - n0
+	if planted == 0 {
+		t.Fatal("no nodes planted")
+	}
+	if used := int(w.NextNodeID - id0); used != planted {
+		t.Errorf("planted %d nodes but used %d node IDs: the plan was computed twice", planted, used)
+	}
+}
+
+// flyCircularize plants C from a 200 x 1000 km orbit with the given trims
+// and holds, ticks until the burn is done, and returns the resulting
+// periapsis and apoapsis radii. A burn that fires true gives ~1000 x 1000 km.
+func flyCircularize(t *testing.T, mode spacecraft.BurnMode, pitch, heading float64) (rp, ra float64) {
+	t.Helper()
+	w := mustWorld(t)
+	c := w.ActiveCraft()
+	mu := c.Primary.GravitationalParameter()
+	rPeri := c.Primary.RadiusMeters() + 200e3
+	a := (rPeri + c.Primary.RadiusMeters() + 1000e3) / 2
+	frame := orbital.ReferenceFrameForPrimary(c.Primary)
+	c.State.R = frame.ToWorld(orbital.Vec3{X: rPeri})
+	c.State.V = frame.ToWorld(orbital.Vec3{Y: math.Sqrt(mu * (2/rPeri - 1/a))})
+	c.AttitudeMode, c.PitchTrim, c.HeadingTrim = mode, pitch, heading
+	if _, err := w.PlanCircularizeAtApoapsis(); err != nil {
+		t.Fatalf("PlanCircularizeAtApoapsis: %v", err)
+	}
+	w.Clock.WarpIdx = 3
+	fired := false
+	for i := 0; i < 400000; i++ {
+		w.Tick()
+		if c.ActiveBurn != nil {
+			fired = true
+		}
+		if fired && c.ActiveBurn == nil && len(c.Nodes) == 0 {
+			break
+		}
+	}
+	if !fired || c.ActiveBurn != nil || len(c.Nodes) != 0 {
+		t.Fatalf("burn did not complete (fired=%v)", fired)
+	}
+	r, v := c.State.R.Norm(), c.State.V.Norm()
+	h := c.State.R.Cross(c.State.V).Norm()
+	sa := 1 / (2/r - v*v/mu)
+	e := math.Sqrt(math.Max(0, 1-h*h/(mu*sa)))
+	return sa * (1 - e), sa * (1 + e)
+}
+
+// TestPlantedBurnIgnoresTrims pins #1037: a planted burn flies its node's
+// direction whatever the pitch / heading trims say (a -45 deg heading trim
+// used to leave 324 x 206 km after a circularize). The zero-trim run is the
+// equal case; the trimmed runs must land on the same orbit.
+func TestPlantedBurnIgnoresTrims(t *testing.T) {
+	rp0, ra0 := flyCircularize(t, spacecraft.BurnPrograde, 0, 0)
+	if ra0-rp0 > 20e3 {
+		t.Fatalf("zero-trim circularize left %.0f x %.0f km", rp0/1e3, ra0/1e3)
+	}
+	for _, tc := range []struct {
+		name           string
+		mode           spacecraft.BurnMode
+		pitch, heading float64
+	}{
+		{"heading -45", spacecraft.BurnSurfacePrograde, 0, -math.Pi / 4},
+		{"pitch +20 heading +30", spacecraft.BurnSurfacePrograde, 20 * math.Pi / 180, 30 * math.Pi / 180},
+	} {
+		rp, ra := flyCircularize(t, tc.mode, tc.pitch, tc.heading)
+		if math.Abs(rp-rp0) > 2e3 || math.Abs(ra-ra0) > 2e3 {
+			t.Errorf("%s: orbit %.1f x %.1f km, want the zero-trim %.1f x %.1f km", tc.name, rp/1e3, ra/1e3, rp0/1e3, ra0/1e3)
+		}
+	}
+}

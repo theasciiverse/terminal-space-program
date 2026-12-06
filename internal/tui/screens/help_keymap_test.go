@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/key"
 
+	"github.com/jasonfen/terminal-space-program/internal/keylayout"
 	"github.com/jasonfen/terminal-space-program/internal/tui"
 	"github.com/jasonfen/terminal-space-program/internal/tui/screens"
 )
@@ -22,7 +23,7 @@ var rawKeyDisplay = map[string]string{
 	"shift+up": "shift+↑", "shift+down": "shift+↓",
 	"alt+left": "alt+←", "alt+right": "alt+→", "alt+up": "alt+↑", "alt+down": "alt+↓",
 	" ":  "space",
-	"f1": "F1", "f2": "F2", "f4": "F4", "f5": "F5", "f9": "F9",
+	"f1": "F1", "f2": "F2", "f3": "F3", "f4": "F4", "f5": "F5", "f8": "F8", "f9": "F9",
 }
 
 func displayKey(raw string) string {
@@ -199,7 +200,7 @@ func TestHelpGlossaryNamesCargoAndHoldRow(t *testing.T) {
 // STAGES pips row says a booster group is lit together.
 func TestHelpGlossaryNamesBoosterReadouts(t *testing.T) {
 	tokens := screens.HelpKeyTokens()
-	for _, code := range []string{"boosters", "core"} {
+	for _, code := range []string{"boosters", "core", "ground", "miss", "lpd"} {
 		if !tokens[code] {
 			t.Errorf("F1 glossary missing a line naming %q (ADR 0058 decision 14)", code)
 		}
@@ -208,9 +209,126 @@ func TestHelpGlossaryNamesBoosterReadouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"| `boosters / core` |", "DRY", "booster group", "PROPELLANT's fuel row"} {
+	for _, want := range []string{"| `COVERAGE` |", "no gap this lap", "| `boosters / core` |", "| `ground / miss / lpd` |", "| `rsv` |", "`rsv 10%`", "`+` is long, past the site; `\u2212` is short of it", "DRY", "booster group", "PROPELLANT's fuel row"} {
 		if !strings.Contains(string(doc), want) {
 			t.Errorf("docs/controls.md glossary lacks %q", want)
+		}
+	}
+}
+
+// TestSpawnFormArrowsRowNamesFrozenEllipse (ADR 0065 decision 8): the SPAWN
+// FORM `← / →` row names the frozen-ellipse stop in F1 and in controls.md.
+func TestSpawnFormArrowsRowNamesFrozenEllipse(t *testing.T) {
+	h := screens.NewHelp(screens.Theme{})
+	h.OpenFor("SPAWN FORM")
+	f1 := strings.Join(strings.Fields(h.Render(140, 40, keylayout.QWERTY)), " ")
+	doc, err := os.ReadFile("../../../docs/controls.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Its own row, not a tail on the first: F1 truncates a row to the width,
+	// and at the 140x40 Design Size the tail would be cut off.
+	const want = "frozen ellipse (1,748 x 17,409 km, 57°, 30 h); spawns slot a fifth of a lap apart"
+	if !strings.Contains(f1, "← / → at the Moon one step past the ceiling is the "+want) {
+		t.Error("F1 SPAWN FORM page lacks the Moon row")
+	}
+	if !strings.Contains(string(doc), "| `←` / `→` at the Moon | One step past the ceiling is the "+want+" |") {
+		t.Errorf("docs/controls.md lacks the Moon row")
+	}
+}
+
+// TestHelpNamesTheSiteLandingAutopilot (ADR 0067 decision 12): the `;` row
+// reaches Site, `q` in SITE engages Site+, `Z / X` hand over a descent rate
+// and `z / x` take the raw throttle, in F1 and in controls.md row for row.
+func TestHelpNamesTheSiteLandingAutopilot(t *testing.T) {
+	h := screens.NewHelp(screens.Theme{})
+	h.OpenFor("MANUAL FLIGHT")
+	f1 := strings.Join(strings.Fields(h.Render(140, 40, keylayout.QWERTY)), " ")
+	doc, err := os.ReadFile("../../../docs/controls.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Surface → Orbit → Target → Port → Site",
+		"q (SITE) in SITE: guidance nose (Site+ brake), up in final; throttle stays yours; arrows trim; N flies it all",
+		"arrows (Site+ auto) under N: ←/→ aim short/long, ↑/↓ left/right; 1 km, 250 m inside 50 km, 25 m inside 5 km; alt ≤10 m; | clears",
+		"reset pitch trim and heading trim to 0 (in PORT, the port-face trims; Site+ auto: the aim)",
+		"e (SITE) in SITE: hold straight up (Site−), no guidance; under N, e sinks",
+		"e / q (Site+ auto) under N, approach and final: e sinks 1 m/s slower, q faster; z x Z X take the throttle",
+		"q e w s a d (rcs) in SITE with RCS armed: pulse fwd / back, up / down, left / right; refused under N, free under q",
+		"r engine: main / rcs; a Dragon also has superdraco (landing burn, N uses it either way)",
+		"alt+e / alt+q under Site+ auto, approach and final: the same sink steps, 0.3 m/s a press",
+		"planted burn ignores the pitch and heading trims: it flies its node's direction; manual burns and pulses keep them",
+	} {
+		if !strings.Contains(f1, want) {
+			t.Errorf("F1 MANUAL FLIGHT page lacks %q", want)
+		}
+	}
+	for _, want := range []string{
+		"Surface → Orbit → Target → Port → Site",
+		"| `q` in Site | The guidance nose hold (`hold: Site+ brake (SITE)`)",
+		"final: straight up, held, no lean",
+		"the arrows trim the nose as on `s`: `←` / `→` lean it 5° (`alt` 1°), the first `↑` / `↓` takes the cross axis from the guidance until `|`",
+		"| `←` `→` `↑` `↓` under `Site+ auto` | Under `N`'s autopilot the arrows move the aim, not the nose:",
+		"1 km a press beyond 50 km, 250 m inside that, 25 m inside 5 km (`alt` 10 m, 2.5 m inside 5 km)",
+		"| `⌖` | the landing view: where the computer is flying to; when it differs from the flag the `⚑` shows only inside 10 km |",
+		"under `N` the arrows move the aim, under `q` they trim |",
+		"| `e` in Site | Holds straight up (`hold: Site− (SITE)`)",
+		"It never lights, cuts or throttles the engine, never caps warp and holds no rate of descent",
+		"| `e` / `q` under `Site+ auto` | Under `N`'s autopilot, in approach and final, set the rate of descent:",
+		"| `q` `e` `w` `s` `a` `d` in Site with RCS armed | The six letters pulse along the site axes instead of selecting holds",
+		"| `r` | Switch between the main engine and RCS thrusters; a Dragon cycles main, superdraco, rcs.",
+		"Refused under `N` (`Site+ auto` owns the engine); free under the `q` nose hold and by hand",
+		"Under the `q` nose hold `e` is a plain hold key",
+		"| `B` | Plant the deorbit burn only: the same one retro node, footer line and refusals as `N`",
+		"`Z` / `X` / `z` / `x` take the throttle and keep the steering",
+		"the descent rate `e` / `q` set",
+		"(`alt+e` / `alt+q` 0.3 m/s)",
+		"| `Site+` / `Site+ auto` / `ROD` | `q` in SITE holds the guidance nose",
+		"`N` flies everything (`Site+ auto wait` in amber until the brake lights",
+		"a Dragon reads `Site+ auto chute` between `wait` and `brake`",
+		"reads `hold: Site+ auto chute` under the canopy until it cuts the chute and lands on the flag",
+		"It also puts the navball on SITE and engages the full landing autopilot (`hold: Site+ auto wait`, amber)",
+		"engages it from the current state with no new burn (footer `Site+ auto: landing from here`)",
+		"the orbit is too low for your brake (`deorbit: brake needs 66 km, orbit 50 km`",
+		"Each refused `N` or `B` press also writes a `deorbit refused:` row to the recording",
+		"`N` plans a **boostback** instead (footer `boostback onto LZ-1 → 1343 m/s in 12s, stop 12 m short, entry 670 m/s`)",
+		"then an entry burn on three engines of nine on the way down when the fall needs one (`entry` in the footer)",
+		"(`needs 3742 m/s, stage has 2934 m/s`: the Δv of the smallest tank of the same stage that closes a plan)",
+		"(`landing burn lights 11.8 km up`)",
+		"Off orbit it plants the boostback and its entry burn",
+		"`hold:` reads `Site+ wait` until the engine is lit",
+		"`b` (surface retrograde, the engine yours: footer `Site+ off: engine lit by hand`) switches it off",
+		"| planted burn | A burn planted as a node (`C`, `B`, `N`, the planner) ignores the pitch and heading trims and flies its node's direction",
+	} {
+		if !strings.Contains(string(doc), want) {
+			t.Errorf("docs/controls.md lacks %q", want)
+		}
+	}
+	tokens := screens.HelpKeyTokens()
+	if !tokens["Site+"] || !tokens["ROD"] {
+		t.Error("F1 glossary does not name Site+ and ROD")
+	}
+}
+
+// ADR 0067 decision 8: the `o` row names the landing view, the glossary names
+// its rates and the aim cell, and the map markers name the stop mark, in
+// docs/controls.md row for row (F1's wording is pinned in help_rows_test.go).
+func TestControlsDocNamesTheLandingView(t *testing.T) {
+	doc, err := os.ReadFile("../../../docs/controls.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"opens the **landing view** instead",
+		"`range:`, `alt:`, `alt rate:`, `stop:`, `fwd vel:`, `lat vel:`, `lpd:`, `miss:`, `cross:`, `aim:`, `hold:`, `throttle:`, `rcs:`, `monoprop:`, with `twr:` (thrust over weight) under `throttle:`",
+		"| `alt rate` | LANDING chip",
+		"| `fwd vel` / `lat vel` | LANDING chip",
+		"| `aim` | LANDING chip",
+		"| `⊙` | the landing view: where the powered stop ends",
+	} {
+		if !strings.Contains(string(doc), want) {
+			t.Errorf("docs/controls.md lacks %q", want)
 		}
 	}
 }

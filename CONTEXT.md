@@ -65,13 +65,17 @@ to burnout and cannot be throttled, cut, relit or dropped while lit
 throttle (see **Throttle Target**) and drops any time, shutting down on
 separation. Dry boosters stay attached until `space`. A booster stage
 models a pair: its drop spawns two passive Vessels named
-`<vessel>-booster1` / `-booster2`, each half the stage. On screen:
+`<vessel>-booster1` / `-booster2`, each half the stage; a liquid pair's
+halves keep their remaining fuel and their legs (`CanSoftLand`) for a
+later recovery (ADR 0064, #726). On screen:
 ENGINE's title badge (`· boosters T-1m02s`, `· boosters DRY`,
 `· boosters 100% T-1m47s`) and the throttle row's label (`core:` /
-`boosters:`). Stage names (`SRBs`, `Core`) stay on STAGES and the drop
-flash; the catalog's `booster` *tier* is a palette grouping, not this.
+`boosters:`). Stage names (`SRBs`, `Core`, `Side Boosters`) stay on
+STAGES and the drop flash; the catalog's `booster` *tier* is a palette
+grouping, not this. The Falcon Heavy's pair (`fh-boosters`, "Side
+Boosters", ADR 0064) is two `f9-s1` summed over a plain `f9-s1` core.
 _Avoid_: Strap-on, Side stage, SRB (one kind of booster), Sustainer (the
-tier word).
+tier word), Side cores (SpaceX's own word is "side boosters").
 
 **Lit With the Stage Above** (ADR 0058):
 The mark that makes a Stage a **Booster**: authored on a Loadout's part
@@ -398,6 +402,34 @@ than five. Arrows for the neighbourhood; `Enter` opens the typed box for an
 exact figure.
 _Avoid_: Presets (they are computed per body, not a table), Rungs (the
 ladder metaphor belongs to the deleted `altitudePresets`).
+A body may offer an **Orbit Preset** past its ceiling (ADR 0065); it is
+not a stop and is authored, not derived.
+
+**Orbit Preset** (ADR 0065):
+An authored orbit a body offers on the spawn form past its Orbit Ceiling:
+the full element set (a, e, inclination, argument of periapsis), stepped
+to with `→` from the top **Orbit Stop** and shown by name with its
+perilune x apolune, inclination and period. Authored in
+`internal/sim/data/orbit_presets.json`, never in the bodies file (the
+bodies file feeds `body_catalog_hash`). The one shipped preset is the
+Moon's **Frozen Ellipse**. Spawns onto a preset are **slotted**: the
+first at apolune, each later one a fifth of a lap behind the last vessel
+already on that ellipse, so five spawns make a ring. On the form the
+INCLINATION and DIRECTION rows read `set by the frozen ellipse`;
+`--altitude frozen` is the CLI spelling.
+_Avoid_: preset altitude (it is not an altitude), orbit template, named
+orbit (ambiguous with the Orbit Stops' synchronous stop).
+
+**Frozen Ellipse** (ADR 0065):
+The Moon's **Orbit Preset**: 1,748 x 17,409 km, 57°, apolune over the
+south pole, 30h00m46s, the LCRNS reference orbit. "Frozen" names the real
+orbit's property (Earth's pull holds its eccentricity and argument of
+perilune); in the game no orbit is perturbed, so every ellipse is frozen
+and the name is a fact about the reference, not a mechanism. A relay on
+it spends 27 of every 30 hours over the southern far side with Earth in
+view.
+_Avoid_: ELFO (fine in sources, not in game text), frozen orbit (bare;
+say which), halo (a different orbit family).
 
 **System Filter** / **Show-All Toggle** (v0.24 / ADR 0031):
 The spawn-form mechanism that hides off-**Scale Class** craft by default
@@ -633,6 +665,14 @@ beyond bodies. Ephemeral TUI state; answers "whose is this line" so that
 color never has to carry identity.
 _Avoid_: Hover, Selection.
 
+**Look** (ADR 0072):
+How every picture the game draws turns its pixels into characters. **Dots** is braille and draws in
+any terminal. **Solid, coarse** and **Solid, fine** draw filled areas (a Body's disk, a hull, the
+ground, the navball) as solid squares with two colours a cell, at 3 or 4 rows a cell; lines stay
+dots. The player flips it with F8 and it is theirs alone. A look the terminal cannot draw shows
+boxes; the game does not detect this.
+_Avoid_: glyph set, render mode, theme, font.
+
 **Line Class** (ADR 0041):
 Which of three families a drawn trajectory belongs to, carried by line
 style alone: **Real** (solid — a live orbit; bright for the active
@@ -657,6 +697,7 @@ a background colour on every cell of the canvas (haze at the horizon fading
 to deep blue overhead, black past the atmosphere's Cutoff Altitude, none over
 an airless Body), so every dot of every class draws over them unchanged and a
 dashed climb path keeps its cells.
+In a solid look a line over a body shows with the body behind it.
 _Avoid_: Line type, Stroke.
 
 **Pan** (ADR 0042):
@@ -703,6 +744,7 @@ second recorded exception to the whole-metre rule after `port:`. The launch/surf
 (`V`) is the same shape — its own toggling jump key, altitude-derived
 entry scale, also outside the `v` cycle — and the two can stack (jumping
 to Proximity from inside the chase-cam and back).
+On a surface target (a **Site** or landed vessel) `o` opens the **Landing View** instead.
 _Avoid_: Docking view, RPO screen.
 
 **Centerline scope** (ADR 0055, amended 2026-10-23; was **Centerline view**):
@@ -818,16 +860,145 @@ stores its own Target (`TargetNone` / `TargetBody` / `TargetCraft` /
 switches. `TargetNone` is the zero value and means consumers fall back to
 their kind-less defaults.
 
-**Target Cycle** (grilled 2026-09-04, #425): the order `t` walks. **Nearest
-first**: none, then the moons of the Vessel's current Primary, then other
-Vessels (nearest first; a **Batch** counts once, as its nearest member, and
-its carrier counts on its own), then the remaining Bodies outward in catalog order with their
-moons after them; the Vessel's own Primary is skipped (it is never a
-useful aim). From LEO the first press is the Moon; from lunar orbit it is
-Earth. The order re-derives when the Primary changes, but the bound
-Target itself never jumps on an SOI change. There is no reverse cycle.
-_Avoid_: Aim, Lock, Selection, Catalog order (the pre-#425 cycle, which
-put Mercury first from LEO and made the Moon the ninth press).
+**Target Menu** (ADR 0066; replaces the **Target Cycle** of #425): the card
+`t` opens over the live map, grouped VESSELS, SITES ON THE <body>,
+PARTNERS, BODIES, **nearest first** inside each group (the #425 order,
+kept: the moons of the Vessel's current Primary lead BODIES, a **Batch**
+is one row, the Vessel's own Primary is never listed). `↑/↓` and `enter`
+pick; **`t` again takes the highlighted row**, so `t t` is what one `t`
+did before (the Moon from LEO, the partner after an undock); `esc`
+closes; `T` clears. SITES shows the five nearest **Sites** and a `… N
+more` row that opens the full list in place; on your own Site `r`
+renames and `d` deletes (a `delete / keep it` card). Warp keys still work
+while it is open. On body info `t` still targets the body shown.
+_Avoid_: Target cycle (retired), Aim, Lock, Selection, Picker (the
+rendezvous and roster pickers are other things).
+
+**Site** (ADR 0066):
+A named point on a Body's surface and a **Target** kind of its own
+(`TargetSite`): a **flag** where a Vessel touched down (`Lander-1 site`,
+planted by every soft touchdown, never by a pad spawn), a **wreck** where
+one crashed (`Lander-2 wreck`, outlives **End Flight**), a named **point**
+(the coverage rung's south pole), later a **zone** (#726). It has a body,
+a latitude and longitude, a kind, a name, the planting Vessel's ID and
+two wall-clock stamps; it is saved with the game (schema 21), drawn as
+`⚑` / `☠` on the disk, named by **Inspect**, and listed under SITES in the
+**Target Menu**. Its target state is the co-rotating surface point, the
+landed integrator's own formula, so Δincl and plane nodes read against it
+as against a parked Vessel (the launch window and the Rendezvous Planner
+refuse a Site). A partner's Site comes from the **Site Ledger** and sits
+under PARTNERS. Only the owner renames or deletes.
+Landing aim (ADR 0067): a Site has a real position and, for the vessel
+landing on it, a **Computer's Site**; the real `⚑` is drawn only inside
+`SiteRevealRangeM` (10 km of ground range) when the two differ, and `lpd:`
+keeps reading the real Site.
+_Avoid_: Waypoint, Marker (a Site is state, a marker is ink), Landing
+site (one kind of Site), Flag (the glyph, not the noun).
+
+**LZ (landing zone)** (ADR 0068):
+A numbered landing place at a **Site**: `LZ-1`, `LZ-2`. A flag is its own LZ-1;
+the shipped zones (`LC-13`, `Kern LZ`, `Tranquility Base`, `Sinus Medii`) have two.
+An LZ is a circle 86 m across (`SiteLZRadiusM` 43); a touchdown inside one plants
+no flag. `N`, `B` and `q` claim the lowest free LZ at the press; a vessel
+standing in the circle, or holding a claim, takes it. On screen the name is the
+site's, a space, the LZ's (`Flag-1 LZ-2`).
+_Avoid_: Pad (the launch pad only), Landing site.
+
+**Recovery place / `recover:`** (ADR 0069 decisions 12, 13):
+The pad card's choice per droppable stage (one that can land: legs, a command
+source and an engine): an **LZ** at a site near the pad, a **drone ship**, or
+none. Saved on the stage. At the drop the stage takes the place as its own
+target and `N` is pressed on it, the pilot's `t` target untouched. A drone ship
+is a site with one LZ stationed a typed distance downrange of the pad along the
+launch heading, named `Drone Ship`; it follows the vessel's ground track until the
+cutoff and never moves after it.
+**Ship auto** (ADR 0071 decision 3): the Falcon Heavy core's default for `ship`, no
+distance typed (stored as the pick's distance 0). The ship starts 250 km out and, from
+the first moment a landing works without a boostback, takes where the core's fall
+would stop; the core burns to the smallest reserve that lands and the ship stops at
+MECO. A fall faster than 2,000 m/s at 70 km gets an entry burn of at least 100 m/s.
+_Avoid_: Booster target, Return site.
+
+**Landing reserve / MECO / BECO** (ADR 0069 decision 15):
+With a recovery place set, the bottom stage's engines cut off by themselves when it
+has just enough propellant left for the way home (boostback, entry burn, landing
+burn, the landing margin and `RecoveryPadKg`). The reserve is held in the stage's
+dry mass until the drop. The ENGINE badge counts `T-` to the cutoff and reads
+`MECO` for the core, `BECO` for side boosters, where it reads `DRY` otherwise.
+Recovery none burns to dry.
+
+**Three-engine landing burn** (ADR 0071 decision 1; `ThreeEngineLandingThrottle`):
+A recovering Merlin stage lands on one engine of nine (`landing_throttle` 1/9). When
+the one-engine reserve solve has not closed and a three-engine plan does, the
+stage's landing throttle becomes 3/9 at the cutoff and the dropped stage flies its
+landing on three. A stage whose one-engine plan closes first never changes. The
+cutoff is then the three-engine plan's own reserve line, so it comes later and
+holds less than a one-engine cutoff would. No readout names the count yet.
+_Avoid_: Triple burn, extra engines.
+
+**Landing Autopilot** (ADR 0067; `Site+`):
+The vessel flies its own landing on the targeted **Site**: `N` plants the
+deorbit burn, puts the navball on `[SITE]` and engages it; it coasts to the
+brake cue, then **brake**, **approach** (path steeper than 45 degrees) and
+**final** (ground speed under 3 m/s: 3 m/s sink at 100 m, 1 m/s under 30 m),
+to touchdown, on any vessel that can brake, active or not. The hold row reads
+`Site+ auto <phase> (SITE)`, `wait` before the light, in amber. `q` in
+`[SITE]` is a different thing: a guidance **nose hold** (retrograde through the
+brake, straight up in final) that leaves engine and throttle to the pilot.
+`e` is `Site−`, straight up. `Z`/`X` or `z`/`x` hand the throttle to the pilot;
+`b` or any hold key takes the autopilot off; `q` flies the nose hold again.
+Under `N`, `e`/`q` click the descent rate (**ROD**, 1 m/s, `alt` 0.3). A reach
+test refuses a site it cannot make (`OutOfReachAuthorityFrac`, 0.10 of the
+stopping distance); while it flies, `miss:` and `cross:` read its own
+forecast, and warp is capped at 10x while it burns. Real terms: Apollo
+P64 to P66 (ROD is P66).
+_Avoid_: Auto-land.
+
+**Reserve** (ADR 0067; `rsv`):
+The share of throttle the brake plan keeps in hand: the cue, `stop:`, `N` and
+the autopilot all plan the brake at `1 - BrakeReserveFrac` (90%) for every
+vessel, and the ENGINE row says so, `▸ brake at 73.2 km  T-16m44s  rsv 10%`.
+Before it, the cue assumed 100% and a pilot lighting at the cue ended 43 km
+short on the Lander.
+
+**One-burn landing** (ADR 0069 decision 10; `landing_throttle` on the part):
+A part marked for it (the Falcon 9 first stage and Side Boosters at 1/9, one
+engine of nine; Packet-1; Dragon at 1) lands on one burn timed to end at the
+ground at 2 m/s (`OneBurnContactMps`). The cue and `N` plan at the reserve
+throttle of the **landing throttle**, the autopilot never asks for more, and
+there is no descent-rate schedule, no `e`/`q` clicks and no second try. Landers
+(LM-class) are unmarked and keep the schedule on every body. A Dragon's mark is
+inert until it has landing engines (slice 6).
+
+**Computer's Site** (ADR 0067):
+Where the vessel's guidance thinks the **Site** is: the real Site plus an
+offset drawn once when the deorbit burn is planted, from a hash of the vessel,
+the Site and the burn tick, so every peer draws the same. By era: a vessel
+with a `nav_sigma_m` on its command part (Apollo-era crewed) and no COMMS link
+at the burn draws 2 km along and 1 km across (1 sigma); with a link, or on a
+modern or uncrewed vessel, 3 m. TARGET's `miss:` / `cross:` read it; the
+landing view draws it as `⌖` beside the real `⚑`. The first link between the
+burn and the brake corrects it once (the ground update, footer
+`⚑ update: site moved <d>`). Real term: Apollo 12's landing-site update (Noun 69).
+_Avoid_: Nav error (the mechanism, not the thing the pilot sees).
+
+**Aim Point** (ADR 0067):
+The landing aim the pilot has moved off the Computer's Site, in metres along
+and across the track. Under `N`, arrows move it by ground range to the site
+(1 km beyond 50 km, 250 m to 5 km, 25 m inside; `alt` 10 m, 2.5 m inside
+5 km) and `|` clears it; read as `aim:` on the LANDING chip and, while set,
+as the third cell of TARGET's `miss:` row. Under the `q` nose hold the same
+arrows trim the nose instead (**Pitch Trim**).
+
+**Landing View** (ADR 0067):
+`o` with a **Site** or landed vessel targeted: the **Proximity View**'s
+horizon-frame sibling, a side picture through the track plane at the site
+(ground arc, the stop arc ending at `⊙`, `⚑` / `⌖`, the vessel sprite), the
+LANDING chip (`alt rate:`, `fwd vel:`, `lat vel:`, `stop:`, `twr:`,
+`throttle:`, `hold:`, `aim:`) and the OVERHEAD inset in the top-right corner
+(along-track true scale, cross axis on its own bar; `F2` hides it). The track
+axis is latched at entry so the picture holds still. `V` draws the targeted
+`⚑` too. Fitted from straight-line range, 2.25 x, 50 m at least.
 
 **Inertial** (hold, ADR 0063):
 The attitude hold that keeps the nose where it points now, chosen with `A`.
@@ -842,7 +1013,7 @@ drops. Real term: Shuttle DAP `INRTL`. Not a planted-node mode.
 _Avoid_: Free drift, SAS off (TSP models no spin, so they would look the same).
 
 **NavMode**:
-The orientation the navball displays directions in. Four values:
+The orientation the navball displays directions in. Five values:
 **NavOrbit** (frame of the active Vessel's current orbit), **NavSurface**
 (rotating frame of the Primary's surface — local up / horizon), **NavTarget**
 (target-relative frame, only meaningful when a TargetCraft Target is bound),
@@ -850,14 +1021,17 @@ The orientation the navball displays directions in. Four values:
 up/down and left/right across its face; `;` offers it only when the Target
 has a port, the self-switch never enters it, and it drops to NavOrbit when
 the Target changes or loses its port, and a `Port` hold resets to **Inertial**
-when it does). `Port+` is the hold that puts your nose on the port axis, the
+when it does), **NavSite** (`SITE`, ADR 0067: the surface target's horizon frame,
+up, along the track and across it; `;` offers it only with a Site or landed
+vessel aimed and the vessel off the ground, and it drops when that stops being
+true). `Port+` is the hold that puts your nose on the port axis, the
 docking attitude. Reaching PORT turns nothing on any vessel; the flash reads
 `nav: PORT`. In PORT the navball's text row reads `pitch` / `yaw` to the port
 axis (see **Misalign**) instead of the surface `pitch` / `hdg`, and the arrow
 keys trim the nose across the port face (see **Pitch Trim**).
-Unlike Focus and Target, NavMode lives on `World`, not on the Vessel — it's
-a known scope cap (each Vessel does not yet remember its own NavMode across
-active-Vessel switches); revisit if that asymmetry starts to bite.
+Like Target, each Vessel remembers its own NavMode (ADR 0067 P22): `;` on one
+never changes another's, and on switching to a Vessel its frame comes back,
+dropping to ORBIT if it can no longer offer it (no target, port or site).
 
 **NAVIGATION's `speed:` follows NavMode and names it** (#601, ADR 0051 13d):
 `0.00 m/s (surface)` on the pad (speed over the turning ground),
@@ -1211,6 +1385,9 @@ un-Landed transition releases the Vessel with full surface co-rotation
 velocity — the ~465 m/s eastward boost at Earth's equator. Player
 concept: the Vessel is *parked on the ground, moving with the ground*.
 
+Every soft touchdown (either route below) also plants a flag **Site** at
+the touchdown point (ADR 0066); a Launchpad spawn does not.
+
 Set by:
 - A **Launchpad** spawn (also sets [[#launchpad|OnPad]] true).
 - A controlled-descent **Touchdown** — a Vessel with `CanSoftLand`
@@ -1273,6 +1450,12 @@ _Avoid_: East / west (true only at a due-east heading; Jason trimmed to a
 holds, and `→` moves the nose *away* from a prograde marker), a signed
 `+15°` (read as contradicting the navball's `pitch -15°`, #548).
 
+**Pitch Trim in SITE** (ADR 0067 P33; amends the entry above):
+Under the `q` nose hold `←` / `→` lean the guidance nose 5° (`alt` 1°) as on
+any hold, and the first `↑` / `↓` takes the cross axis from the guidance
+until `|` hands both back; `miss:` / `cross:` include the trim. Under `N`
+(`Site+ auto`) the arrows move the **Aim Point** instead.
+
 **Pitch Trim in PORT** (ADR 0055 slice 3; amends the entry above):
 With NavMode PORT the arrows are port-face trims instead: `PortPitchTrim` /
 `PortYawTrim`, `↑` / `↓` up / down and `←` / `→` left / right, 1° a press
@@ -1332,8 +1515,9 @@ a *relative* `|r×v|` threshold rather than the old exact-zero test — a
 real pole is never exactly zero, so the old guards let a shipped North
 Pole preset through as floating-point noise). A **landed** vessel
 target has no orbit to measure, so the figure is its due-east launch
-plane (`r×v` for its co-rotation state) and is tagged as one:
-`Δincl: 53.59° (due east)`.
+plane (`r×v` for its co-rotation state), as is a surface site's; the
+row reads the bare angle (`Δincl: 53.59°`), since a `(due east)` tag
+pushed `lead:` off its column.
 _Avoid_: Launch lat (the old row label), locked, minimum inclination
 (say Inclination Floor).
 
@@ -1385,11 +1569,16 @@ A terminal Vessel state caused by a destructive surface arrival —
 contact velocity above `V_CRIT`, off-vertical attitude, or a Vessel
 without `CanSoftLand` regardless of how gently it touched. Set at
 the `physics.ClampToSurface` site when the Touchdown predicate fails.
-Integration is skipped (no gravity, no drag, no slew); rendering uses
-the composed-stage sprite in `ColorDim` with no engine flame.
+Integration is skipped (no gravity, no drag, no slew) and, since ADR
+0066, the wreck is pinned to its impact latitude and longitude like a
+**Landed** Vessel (before that its inertial position was frozen and the
+ground turned under it; a wreck from an older save, with no stored
+coordinates, still drifts, #881); rendering uses the composed-stage sprite
+in `ColorDim` with no engine flame, and a `☠` **Site** of kind wreck is
+planted at the point.
 Crashed Vessels persist in the slate as visible wreckage at the
 impact point until the player invokes **End Flight** (`E` key,
-confirm prompt) to remove them from the world.
+confirm prompt) to remove them from the world; the wreck Site stays.
 
 Player concept: the Vessel is destroyed; the wreckage is a marker,
 not a controllable craft. Auto-switch active to the next Vessel in
@@ -2035,7 +2224,9 @@ Plan** carries one or more **Deployable Payloads**. The Carrier stays
 active after each **Deploy** press, allowing a single launch to deploy a
 full constellation: `Y` one at a time, or `U` all at once on a **Batch**
 (ADR 0059). After a batch release the carrier carries its **Batch Id** as
-the lead, and `L` on it opens the **Spread**. No special
+the lead, and `L` on it opens the **Spread**. `Lunar Relay Carrier x3` is the
+second catalog carrier (ADR 0065): the same NTR Tug with three Lunar
+Relays, dropped one per pass on the **Frozen Ellipse**. No special
 type or flag — "Carrier" is a descriptive role (see **Role**) for any
 Vessel that has a Payload Stack mounted on its nose.
 _Avoid_: Tug (the relay-tug loadout is a Carrier, but not all Carriers
@@ -2114,18 +2305,21 @@ Hall or ion thruster, not the Ion Keeper's 2,500 N) to climb or descend to
 a typed circular altitude by itself. Set with `L` (an altitude box, then a
 card). The Vessel flies an analytic tangential-thrust spiral, propagated
 per tick in closed form like a Kepler coast, so warp is never capped: it
-is not a **Burn** (no `ActiveBurn`, no 10x cap, `G` ignores it). Argon is
-debited from the lit tank as it goes (the mass falls with it; 290 km to
-550 km takes 146.7 m/s, 5.0 kg and 8d01h at 0.17 N). It ends with an
+is not a **Burn** (no `ActiveBurn`, no 10x cap, `G` ignores it). The lit
+tank's propellant is debited as it goes (argon on a Starlink, xenon on the
+Gateway pair; the mass falls with it; 290 km to 550 km takes 146.7 m/s,
+5.0 kg and 8d01h at 0.17 N). `U` or dropping a stage (`space`) stops it. It ends with an
 Event Flash (`raise complete, 550 km`; a descent reads `lower complete,
 N km`), on `L` again (`raise stopped at 412 km`) or when the tank is dry
-(`argon exhausted at 412 km`). ENGINE's title reads `● RAISE` and its node
+(`argon exhausted at 412 km`, `xenon exhausted at 412 km` on a xenon one). ENGINE's title reads `● RAISE` and its node
 row `▸ raise → 550 km  now 412 km  T-4d06h` (`starts in 4h12m` while the
 order waits); a descent reads `lower →` and wears the same badge.
 Refused, with the reason flashed, on a chemical engine (`raise: thrust
 too high for a spiral`), no engine, an orbit with e > 0.05, a target
 below the atmosphere or beyond half the SOI, a vessel that is landed,
-docked or mid-burn (`raise: not free`), and for a probe with no link
+mid-burn or docked in a stack with another player's vessel (`raise: not
+free`; a docked stack that is all yours is accepted, the lit stage's thrust
+decides), and for a probe with no link
 (`NO SIGNAL`). A node burn pauses a running raise; it resumes after.
 _Avoid_: Autopilot (it is an order the sat executes, not a hold), Burn
 (it is not one; nothing caps warp), Spiral (the mechanism, fine in prose),
@@ -2160,8 +2354,9 @@ The fifth `FuelType` (`argon`), the propellant of the `starlink` part's
 Hall thruster (0.17 N at Isp 2,400 s; 20 kg aboard, 5.0 kg per raise from
 290 km to 550 km). Reads in PROPELLANT like any tank; sprite colour
 `#9FA8FF`.
-_Avoid_: Krypton (the first-generation gas, not modelled), Xenon, Electric
-propellant.
+_Avoid_: Krypton (the first-generation gas, not modelled), Electric
+propellant. Xenon is its own `FuelType`, the Gateway pair's propellant
+(PPE, 2.33 N at 2,670 s).
 
 **Role**:
 A descriptive UI string on `Spacecraft` and `Loadout` (`"relay-sat"`,
@@ -2185,7 +2380,9 @@ graph as a forwarding node, extending coverage without any player "enable
 relay" action. The relay comsat loadout is the canonical starter unit. The `starlink`
 part is a relay sat with a 5,000 km antenna: it forwards for its siblings
 and for low-orbit vessels outside the home blanket, never for the Moon
-(ADR 0059 decision 1).
+(ADR 0059 decision 1). The `lunar-relay` part is a relay sat for the Moon:
+280 kg, the Starlink's argon thruster, a 100,000 km antenna that reaches a
+DSN dish from lunar apolune and a lander from the whole lap.
 _Avoid_: Relay satellite (verbose; Relay Sat is the canonical short form
 in prose), Relay drone, Comm sat.
 
@@ -2200,14 +2397,19 @@ antenna + a probe core on one stage — to a Body's surface and touching
 down; once **Landed**, the relay-antenna craft is immediately a body-fixed
 relay node, with no staging or "establish station" step. The relay graph
 treats Landed Vessels with relay antennas identically to DSN stations —
-they are body-fixed (co-rotating) relay nodes.
+they are body-fixed (co-rotating) relay nodes, in the live graph and in
+the coverage sampler (ADR 0066). Two surface points are not in line of
+sight of each other, so a landed relay covers a **Site** only at its own
+point (#880).
 _Avoid_: DSN (that's the catalog ring), Station (overloaded with space
 stations), Network node (engineering term, not player-facing).
 
 **CommNet** (Communications Network):
 The relay graph that determines whether an uncrewed **Vessel** can be
 commanded. Computed once per tick from all antenna-equipped Vessels plus
-the **DSN ground-station ring**; each probe Vessel's reachability is BFS
+the **DSN ground-station ring**, plus every partner **Ghost** with a relay
+antenna as a forwarding node (ADR 0066; never a source or a sink); each
+probe Vessel's reachability is BFS
 from that Vessel through relay hops to any ground station. **Crewed**
 Vessels are never gated (they always have `Controllable = true`);
 uncrewed **probe** Vessels require a relay chain to be commandable.
@@ -2330,8 +2532,8 @@ _Avoid_: Retransmit (correct in RF but not player vocabulary), Relay
 hop (fine in prose for one segment of the chain; relay forwarding
 describes the property).
 
-**Coverage objectives** (`relay_coverage` / `establish_contact`):
-Two mission **Kinds** (ADR 0027 / ADR 0025) that evaluate the **CommNet**
+**Coverage objectives** (`relay_coverage` / `establish_contact` / `lunar_coverage`):
+Three mission **Kinds** (ADR 0027 / ADR 0025 / ADR 0065) that evaluate the **CommNet**
 graph:
 - **`relay_coverage`** — passes when ≥N relay-antenna Vessels in the
   slate all have `HasConnection == true`. Used for constellation
@@ -2339,12 +2541,32 @@ graph:
 - **`establish_contact`** — passes when the active Vessel currently has
   `HasConnection == true`. Instantaneous + pass-and-stick, like
   `reach_altitude`.
+- **`lunar_coverage`** — passes when **Site Coverage** of the named site
+  over the next lap reaches `pass_frac` (1.0 for Far Side Relay).
+  Slate-wide like the other two; forward-sampled, no accumulator.
 
-Both are slate-wide (they read `World.CommGraph`) and require no per-craft
+All three are slate-wide (the first two read `World.CommGraph`, the third
+the **Site Coverage** memo) and require no per-craft
 binding — the relay graph's reachability covers the durable "is the relay
 still connected?" check as long as coverage holds.
 _Avoid_: Connectivity objective (valid description; `relay_coverage` and
 `establish_contact` are the canonical Kind strings), Coverage check.
+
+**Site Coverage** (ADR 0065):
+The forward-sampled lap behind `lunar_coverage` and the COVERAGE
+**Notice**: from the relays at a body as they stand, the sim steps one
+lap ahead (30 h at one-minute samples for the Moon) and asks the
+production **CommNet** solver, at each sample, whether a direct-basic
+probe at a surface site (the south pole) would be connected. The
+fraction of covered samples is the objective's number and the notice's
+hours; the first uncovered sample is the notice's `gap in`, searched
+round the lap (the sample after the last is the first, a lap on). One
+memo, recomputed only when the relays' elements or the sim hour change
+and at most once per two seconds of wall clock; nothing runs unless a
+rung with a `lunar_coverage` objective is current.
+_Avoid_: coverage percentage (say covered hours of the lap in game text),
+dwell (the deferred accumulator kind; Site Coverage has no accumulator),
+footprint.
 
 ### Orbital geometry
 
@@ -2475,8 +2697,41 @@ draws as a diamond with `port: unknown` and cannot be captured. Otherwise
 never physically interactive: a bump off a Ghost moves only the bumper.
 Its hull takes the same cues as a local one: the dotted **Hull outline** when
 out of your plane, a solid scope circle when **Alongside**.
+A **landed** Ghost (ADR 0066) is placed by body rotation at the viewer's
+clock from its reported latitude and longitude, exact however far the
+two clocks are apart; it draws Dim with no orbit line, is a target, and
+never couples or docks. A Ghost with a relay antenna is the one
+exception to render-only: it is a **CommNet** node that forwards for
+everyone (never a command source, never a station), so a lander links
+through a partner's relay and COVERAGE, the **Linked Now** tint and COMMS
+count the same relays.
 _Avoid_: Shadow, phantom, remote vessel (a Ghost is a projection, not
 the vessel).
+
+**Site Ledger** (ADR 0066):
+The session's record of every player's **Sites**, in `session.json`
+(`sites`, MetaVersion 6) beside the dock cross-ref, flushed on every
+verb and seeded at start like the dock ledger. Sites enter it from the
+owner's seat the frame a touchdown or crash is classified (the server
+runs no physics); the verbs (`Plant`, `Rename`, `Remove`) are owner-only.
+On connect a player's own Sites reconcile with the ledger per Site by
+stamp, newest wins, missing ones published or put back; a save carries
+only its owner's Sites, so a session save loaded solo shows your flags
+and nobody else's. A plain kick or disconnect keeps a player's Sites for
+the session's life; `kick and delete vessels` drops them.
+_Avoid_: Flag store, Shared save, Site table.
+
+**Persisted Report** (ADR 0066):
+The server's copy of each player's last craft report, written to
+`reports/<sha256(fp)>.json` in the session directory when it arrives and
+seeded back into the relay store at start with the owner marked offline
+(the host's own report is never written: its world starts fresh).
+So every absent player's **Ghosts** (orbiting, landed, relays) survive a
+server restart, placed at the viewer's clock, until the owner's next
+report replaces them. `kick and delete vessels` and `--reset-fleet`
+remove the file. ADR 0034's "frozen offline ghosts" freeze past restarts.
+_Avoid_: Ghost save, Snapshot (the live store's read), Payload (the
+player's whole World, a different file).
 
 **Sync**:
 The forward-only verb for joining another player's Subspace: the player
@@ -3191,7 +3446,9 @@ The Active Vessel's always-on flight log, one file per vessel at
 Every row has the same columns: sim date and `T+` from liftoff, altitude,
 speed, mass, throttle, stages left, SOI body, the attitude hold as the
 GUIDANCE box names it, pitch and heading trim, apoapsis and periapsis,
-then the event. A numbers row lands every 1 sim-second while thrusting
+the target block (a targeted vessel's name, range, relative speed, closest
+approach and its TCA, plane angle and lead, as the TARGET box reads them;
+`-` with no target), then the event. A numbers row lands every 1 sim-second while thrusting
 and every 60 while coasting, never more than one per wall-second at any
 warp; every **Action** verb and every lifecycle moment (liftoff, stage,
 SOI change, burn start / complete / stalled, dock, undock, release, bump,
@@ -3503,6 +3760,7 @@ event-driven overlays stayed contextual). "Chip" as a bare word now
 means Notice.
 _Avoid_: Chip (bare; the word now names the Notice class specifically),
 Alert (bare; say Standing Alert), Popup, Widget, card, badge.
+Examples include a rung's coverage (COVERAGE, ADR 0065), stacked after SPREAD.
 
 **Notice bay**:
 The region at the bottom middle of the map, between the two Instrument
@@ -3553,6 +3811,29 @@ not budgeted.
 _Avoid_: Drop / hide for space (the pre-#422 behaviour, where a
 critical Chip clamped onto the canvas painted over its neighbour),
 Collapse (bare; say Compact Form), Responsive.
+
+**Surface Marks** (ADR 0066):
+The per-kind show/hide for what the map draws on a Body's ground: landed
+Vessels, flags, wrecks, partners' marks, and the coverage tint (**Linked
+Now**). `F3` opens a checklist card over the live map (`y` stays the
+rendezvous respond key); `space` or a row's letter flips it; all on by
+default; remembered in Settings. The filter affects the map only: a
+hidden kind stays in the **Target Menu** and targetable, and a targeted
+hidden mark draws alone. **Declutter** (F2) is a separate switch: it
+clears boxes, and it also hides the **Linked Now** tint, but never a map
+mark.
+_Avoid_: Map filter, Layers, Declutter (F2 is boxes, this is marks).
+
+**Linked Now** (ADR 0066):
+The map's faint tint on the targeted **Site**'s Body where the ground is
+linked to a ground station this instant, through whatever the **CommNet**
+links. One tint, drawn as a cell background under the texture, on the
+focused disk only; a view of the moment, never a pass criterion (ADR
+0027): the COVERAGE notice's lap figures are the truth of coverage. Shown
+with the notice; the `coverage now` row of **Surface Marks** and F2 hide
+it.
+_Avoid_: Coverage map (that would be the lap), Footprint (a relay's
+line of sight whether linked or not).
 
 **Declutter**:
 The momentary "hide all overlays" action (`F2`). Retired and rewritten
@@ -4116,3 +4397,8 @@ an **Away** Session. That may well be intended (the Terminal Phase is
 hands-on flying by construction, and a partner who has gone silent
 through it is not coming back to brake), but no ADR says so. Do not
 assume either reading in code or prose; ask before relying on it.
+
+"Lap" in game text means one period of the vessel's own orbit (the Frozen
+Ellipse's 30 h for Far Side Relay); the rung authors it as `lap_s`, it is
+not derived from the live orbit. If a later preset has a different period,
+the rung text must say which lap.

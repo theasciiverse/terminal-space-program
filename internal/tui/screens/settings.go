@@ -3,7 +3,6 @@ package screens
 import (
 	"fmt"
 
-
 	"github.com/jasonfen/terminal-space-program/internal/settings"
 )
 
@@ -23,6 +22,8 @@ import (
 type SettingsScreen struct {
 	theme  Theme
 	cursor int // index into settings.AllChips of the highlighted row
+	// lastChip is the chip row tab left from, so tab back returns there.
+	lastChip int
 
 	// Click-target ranges, recomputed each Render so terminal-resize
 	// can't stale the hit-tests. rowBtns is index-aligned with settings.AllChips, each spanning its full row.
@@ -34,7 +35,7 @@ func NewSettingsScreen(th Theme) *SettingsScreen { return &SettingsScreen{theme:
 // Reset returns the cursor to the top. Called by the App when entering
 // the screen so it always opens on the first Chip, not wherever the
 // cursor last sat.
-func (s *SettingsScreen) Reset() { s.cursor = 0 }
+func (s *SettingsScreen) Reset() { s.cursor, s.lastChip = 0, 0 }
 
 // SettingsAction enumerates the screen's outcomes. Returned by HandleKey
 // and HandleClick so the App performs the actual toggle + persist — the
@@ -42,14 +43,15 @@ func (s *SettingsScreen) Reset() { s.cursor = 0 }
 type SettingsAction int
 
 const (
-	SettingsActionNone               SettingsAction = iota // unhandled key / click
-	SettingsActionCancel                                   // esc / [Back] — return to orbit
-	SettingsActionToggle                                   // flip the returned Chip's visibility
-	SettingsActionToggleTutorial                           // flip the tutorial mission program (Slice 7)
-	SettingsActionToggleChallenges                         // flip the challenge mission program (Slice 7)
-	SettingsActionCycleAutosave                            // cycle the autosave interval (v0.26 S4 / ADR 0033 §E)
-	SettingsActionCycleEmptyReadings                       // cycle Full / Tidy / Compact (ADR 0051 W6, #482)
-	SettingsActionCycleRecordingWindow                     // cycle the Flight Recording window (ADR 0062)
+	SettingsActionNone                 SettingsAction = iota // unhandled key / click
+	SettingsActionCancel                                     // esc / [Back] — return to orbit
+	SettingsActionToggle                                     // flip the returned Chip's visibility
+	SettingsActionToggleTutorial                             // flip the tutorial mission program (Slice 7)
+	SettingsActionToggleChallenges                           // flip the challenge mission program (Slice 7)
+	SettingsActionCycleAutosave                              // cycle the autosave interval (v0.26 S4 / ADR 0033 §E)
+	SettingsActionCycleEmptyReadings                         // cycle Full / Tidy / Compact (ADR 0051 W6, #482)
+	SettingsActionCycleRecordingWindow                       // cycle the Flight Recording window (ADR 0062)
+	SettingsActionCycleLook                                  // cycle the Look, dots / solid (ADR 0072)
 )
 
 // gameplayRows is the number of non-chip toggle rows (Tutorial, Challenges)
@@ -65,7 +67,7 @@ const savesRows = 2
 // displayRows is the display-section row count below saves: the Empty
 // readings cycler (ADR 0051 W6). It occupies cursor index
 // len(AllChips)+gameplayRows+savesRows.
-const displayRows = 1
+const displayRows = 2
 
 // HandleKey maps a raw key string to a SettingsAction. Up/down (and
 // k/j) move the cursor with wrap-around; space / enter toggles the
@@ -82,6 +84,14 @@ func (s *SettingsScreen) HandleKey(key string) (SettingsAction, settings.Chip) {
 	case "down", "j":
 		if n > 0 {
 			s.cursor = (s.cursor + 1) % n
+		}
+	case "tab", "shift+tab":
+		// Two columns, so both directions swap: CHIPS -> first GAMEPLAY row,
+		// right column -> the chip tab left from.
+		if s.cursor < len(settings.AllChips) {
+			s.lastChip, s.cursor = s.cursor, len(settings.AllChips)
+		} else {
+			s.cursor = s.lastChip
 		}
 	case " ", "enter":
 		return s.toggleAt(s.cursor)
@@ -107,6 +117,8 @@ func (s *SettingsScreen) toggleAt(i int) (SettingsAction, settings.Chip) {
 		return SettingsActionCycleRecordingWindow, ""
 	case len(settings.AllChips) + gameplayRows + savesRows:
 		return SettingsActionCycleEmptyReadings, ""
+	case len(settings.AllChips) + gameplayRows + savesRows + 1:
+		return SettingsActionCycleLook, ""
 	default:
 		if i >= 0 && i < len(settings.AllChips) {
 			return SettingsActionToggle, settings.AllChips[i]
@@ -131,7 +143,7 @@ func (s *SettingsScreen) HandleClick(col, row int) (SettingsAction, settings.Chi
 }
 
 // settingsLegend is the key legend on the frame's bottom edge.
-const settingsLegend = "[↑/↓] move · [space] toggle · [esc] back"
+const settingsLegend = "[↑/↓] move · [tab] column · [space] toggle · [esc] back"
 
 // cursorMark is the one list cursor (B11 / G9 Q5): ▸ on the row the cursor
 // is on, two blanks on every other row.
@@ -255,6 +267,8 @@ func (s *SettingsScreen) Render(prefs settings.Settings, width, height int) stri
 		ls = append(append(ls, desc("Full: every row. Tidy: no empty TARGET. Compact: no trailing dash rows.", rw)...), "")
 		ls = append(ls, row(len(settings.AllChips)+gameplayRows+savesRows, y+2+len(ls), lw+1, lw+1+rw,
 			"Empty readings: ‹ "+prefs.EmptyReadingsMode().Label()+" ›"))
+		ls = append(ls, row(len(settings.AllChips)+gameplayRows+savesRows+1, y+2+len(ls), lw+1, lw+1+rw,
+			"Look (F8): ‹ "+prefs.LookMode().Label()+" ›"))
 		stack("DISPLAY", ls)
 	}
 

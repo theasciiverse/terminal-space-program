@@ -8,9 +8,13 @@ package sim
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/jasonfen/terminal-space-program/internal/bodies"
 	"github.com/jasonfen/terminal-space-program/internal/orbital"
+	"github.com/jasonfen/terminal-space-program/internal/physics"
+	"github.com/jasonfen/terminal-space-program/internal/render"
+	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
 )
 
 // --- Analytic verification -------------------------------------------
@@ -130,7 +134,9 @@ func TestPredictPoweredStopMatchesAnalyticConstantGCase(t *testing.T) {
 
 	g0 := stdGravityMps2
 	ispg0 := ispSec * g0
-	mdot := thrustN / ispg0
+	// The predictor brakes at the reserve throttle (ADR 0067 decision 7), so the
+	// closed form takes the thrust it actually flies, not the engine's rating.
+	mdot := thrustN * (1 - BrakeReserveFrac) / ispg0
 	a := massKg0 / mdot
 
 	wantT := analyticStopTime(t, v0, gotG, ispg0, a)
@@ -410,5 +416,188 @@ func TestStopStepSizeSecondsAdaptiveShrinkStillWorks(t *testing.T) {
 	// Neither cap engages: full dt.
 	if got := stopStepSizeSeconds(dt, fuelTimeLeftSec, 1000.0, 1.0); got != dt {
 		t.Errorf("stopStepSizeSeconds = %v, want dt (%v) — neither cap should have engaged", got, dt)
+	}
+}
+
+// TestPredictorsBrakeAtTheReserveThrottle: ADR 0067 decision 7. Both public
+// predictors plan the brake at 1 - BrakeReserveFrac, so the HUD cue, stop: and
+// the N plan agree. Equal case: the same predictors at full throttle differ,
+// so the test can tell a reserve from no reserve.
+func TestPredictorsBrakeAtTheReserveThrottle(t *testing.T) {
+	_, c := dropTestCraft(t, 50_000)
+	c.Thrust = 60_000
+	c.Isp = 311
+	c.DryMass, c.Fuel, c.Monoprop = 5_000, 10_000, 0
+	c.Stages = nil
+	c.State.V = orbital.Vec3{X: -20, Y: 300}
+	c.State.M = c.TotalMass()
+
+	reserve := 1 - BrakeReserveFrac
+	stop, ok := PredictPoweredStop(c, DescentPredictHorizon)
+	wantStop, wok := predictPoweredStopFromAt(c.State, c, DescentPredictHorizon, reserve)
+	fullStop, _ := predictPoweredStopFromAt(c.State, c, DescentPredictHorizon, 1)
+	if !ok || !wok {
+		t.Fatal("predictor refused")
+	}
+	if math.Abs(stop.ElapsedSec-wantStop.ElapsedSec) > 1e-6 {
+		t.Errorf("PredictPoweredStop elapsed %.3f s, want %.3f s (reserve throttle)", stop.ElapsedSec, wantStop.ElapsedSec)
+	}
+	if math.Abs(fullStop.ElapsedSec-wantStop.ElapsedSec) < 1e-3 {
+		t.Fatalf("full-throttle and reserve stops are indistinguishable (%.3f s): the guard measures nothing", fullStop.ElapsedSec)
+	}
+
+	cue, ok := PredictBurnAt(c, DescentPredictHorizon)
+	want, _, wok := burnAtCue(c, DescentPredictHorizon, reserve, burnAtRefineIters)
+	full, _, _ := burnAtCue(c, DescentPredictHorizon, 1, burnAtRefineIters)
+	if !ok || !wok {
+		t.Fatal("cue refused")
+	}
+	if math.Abs(cue.InSec-want.InSec) > 1e-6 {
+		t.Errorf("PredictBurnAt InSec %.3f, want %.3f (reserve throttle)", cue.InSec, want.InSec)
+	}
+	if math.Abs(full.InSec-want.InSec) < 1e-3 {
+		t.Fatalf("full-throttle and reserve cues are indistinguishable (%.3f s)", full.InSec)
+	}
+}
+
+// TestHUDCueAgreesWithPlanLightAtTheSameRefineIterations: ADR 0067 S1 live check. A pin on burnAtRefineIters, not a measurement: the ENGINE row's
+// countdown and the N plan's light read the same brake from the same state, so
+// they agree to the plan's own resolution (S11 measured an 18 s gap when the
+// HUD cue was full throttle; a 3-round refine left 0.5-0.9 s after the reserve).
+func TestHUDCueAgreesWithPlanLightAtTheSameRefineIterations(t *testing.T) {
+	_, c := dropTestCraft(t, 50_000)
+	c.Thrust = 60_000
+	c.Isp = 311
+	c.DryMass, c.Fuel, c.Monoprop = 5_000, 10_000, 0
+	c.Stages = nil
+	c.State.V = orbital.Vec3{X: -20, Y: 300}
+	c.State.M = c.TotalMass()
+
+	hud, ok := PredictBurnAt(c, DescentPredictHorizon)
+	plan, _, pok := burnAtCue(c, DescentPredictHorizon, DeorbitBrakeThrottle, deorbitRefineIters)
+	if !ok || !pok {
+		t.Fatal("cue refused")
+	}
+	if gap := math.Abs(hud.InSec - plan.InSec); gap > 0.1 {
+		t.Errorf("HUD cue %.3f s vs plan light %.3f s, gap %.3f s, want within 0.1 s", hud.InSec, plan.InSec, gap)
+	}
+}
+
+// TestMissReadoutSteadyBrakeHasNoJumps: fix-F. A steady 90 % retrograde hand
+// brake (playtest Lander, 100 km Moon orbit, site 70 deg ahead, N, Site+ off)
+// moves miss: by a few metres a second. The burn-at cue used to be quantised
+// to 13 s/2^8 = 51 ms, which at ~1.6 km/s stepped miss: by up to 85 m. Sampled
+// every second with the cache bypassed over the first 3 min of the brake.
+func TestMissReadoutSteadyBrakeHasNoJumps(t *testing.T) {
+	w, err := NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := w.Crafts[0]
+	for _, b := range w.System().Bodies {
+		if b.ID == "moon" {
+			c.Primary = b
+		}
+	}
+	st, _ := spacecraft.BuildModule(spacecraft.StageModuleLanderID)
+	c.Stages = st
+	c.SyncFields()
+	c.Landed, c.Crashed, c.Crewed, c.Controllable = false, false, true, true
+	r := c.Primary.RadiusMeters() + 100000
+	mu := c.Primary.GravitationalParameter()
+	c.State.R = orbital.Vec3{X: r}
+	c.State.V = orbital.Vec3{Y: math.Sqrt(mu / r)}
+	c.State.M = c.TotalMass()
+	c.CurrentAttitudeDir = c.State.V.Unit()
+	ahead := 70 * math.Pi / 180
+	lat, lon := render.WorldToBodyFixed(c.Primary, render.Vec3{X: math.Cos(ahead), Y: math.Sin(ahead)}, w.Clock.SimTime)
+	w.NextSiteID++
+	w.Sites = append(w.Sites, Site{ID: w.NextSiteID, Body: c.Primary.EnglishName, System: w.System().Name, LatDeg: lat, LonDeg: lon, Kind: SiteFlag, Name: "Flag-1", CraftID: c.ID})
+	w.ActiveCraftIdx = 0
+	w.SetTargetSite(w.NextSiteID)
+	if _, err := w.PlanDeorbitAndEngage(); err != nil {
+		t.Fatal(err)
+	}
+	w.DisengageLandingAutopilot(c)
+	w.SetAttitudeMode(spacecraft.BurnSurfaceRetrograde)
+	// fly the deorbit burn, then coast analytically to 2 s before the burn-at
+	// cue (no drag on the Moon): the 25 min coast is the slow part
+	burned := false
+	for i := 0; i < 200000 && !burned; i++ {
+		w.Tick()
+		burned = i > 10 && len(c.Nodes) == 0 && c.ActiveBurn == nil
+	}
+	cue0, _, ok := burnAtCue(c, deorbitHorizon, DeorbitBrakeThrottle, deorbitRefineIters)
+	if !burned || !ok {
+		t.Fatalf("burned=%v cue=%v", burned, ok)
+	}
+	skip := cue0.InSec - 2
+	c.State, _ = physics.KeplerStep(c.State, mu, skip)
+	c.State.M = c.TotalMass()
+	w.Clock.SimTime = w.Clock.SimTime.Add(time.Duration(skip * float64(time.Second)))
+	c.CurrentAttitudeDir = c.State.V.Unit().Scale(-1) // the held mode slewed to retrograde during the skipped coast
+	t0 := w.Clock.SimTime
+	var lit time.Time
+	lastS, n := -1, 0
+	prev, maxStep := 0.0, 0.0
+	for i := 0; i < 3_000_000 && !c.Crashed && !c.Landed; i++ {
+		w.Tick()
+		el := w.Clock.SimTime.Sub(t0)
+		if lit.IsZero() {
+			if len(c.Nodes) == 0 && c.ActiveBurn == nil && el > 0 {
+				if cue, _, ok := burnAtCue(c, deorbitHorizon, DeorbitBrakeThrottle, deorbitRefineIters); ok && cue.InSec <= 0.5 {
+					c.Throttle = 0.9
+					c.ManualBurn = &ManualBurn{StartTime: w.Clock.SimTime} // canCommand is false in this bare world
+					lit = w.Clock.SimTime
+				}
+			}
+			continue
+		}
+		s := int(w.Clock.SimTime.Sub(lit).Seconds())
+		if s == lastS {
+			continue
+		}
+		lastS = s
+		w.deorbitCache = deorbitCache{} // bypass the 1 s cache bucket
+		lb, _ := w.LandBesideReading()
+		if !lb.MissOK {
+			t.Fatalf("no miss at %d s", s)
+		}
+		if n > 0 {
+			maxStep = math.Max(maxStep, math.Abs(lb.MissM-prev))
+		}
+		prev, n = lb.MissM, n+1
+		if s >= 180 {
+			break
+		}
+	}
+	if n < 150 {
+		t.Fatalf("only %d samples", n)
+	}
+	if maxStep >= 25 {
+		t.Errorf("miss: stepped %.1f m in 1 s on a steady brake, want under 25 m", maxStep)
+	}
+}
+
+// ADR 0070: the stop forecast reads the engine where the burn is. A booster
+// falling in from vacuum, whose live Isp and thrust are the vacuum's, still
+// stops later than the same figures held flat, because the low air costs it
+// thrust.
+func TestPoweredStopForecastReadsTheGroundAirNotTheLiveVacuum(t *testing.T) {
+	_, _, b := falcon9Drop(t, 0.2)
+	b.SetAmbient(0)
+	st := physics.StateVector{
+		R: b.State.R.Unit().Scale(b.Primary.RadiusMeters() + 2500),
+		V: b.State.R.Unit().Scale(-200), M: b.TotalMass(),
+	}
+	curve, ok1 := predictPoweredStopFromAt(st, b, DescentPredictHorizon, 1)
+	flat := *b
+	flat.Stages = append([]spacecraft.Stage(nil), b.Stages...)
+	for i := range flat.Stages {
+		flat.Stages[i].IspVac, flat.Stages[i].IspSL, flat.Stages[i].ThrustVac = 0, 0, 0
+	}
+	other, ok2 := predictPoweredStopFromAt(st, &flat, DescentPredictHorizon, 1)
+	if !ok1 || !ok2 || curve.ElapsedSec <= other.ElapsedSec {
+		t.Errorf("stop with the air's thrust %.3f s (ok %v), with the vacuum's held %.3f s (ok %v), want the first longer", curve.ElapsedSec, ok1, other.ElapsedSec, ok2)
 	}
 }

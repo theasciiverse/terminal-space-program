@@ -22,7 +22,8 @@ func TestNewFromLoadoutResolvedGolden(t *testing.T) {
 	mono, cap, thr, isp := DefaultRCSLoadout(130000)
 	wantSIC := Stage{
 		LoadoutID: LoadoutSaturnVID, Name: "S-IC", Glyph: VesselGlyph, Color: "#FF8C42",
-		DryMass: 130000, FuelMass: 2160000, FuelCapacity: 2160000, Thrust: 35100000, Isp: 263,
+		DryMass: 130000, FuelMass: 2160000, FuelCapacity: 2160000, Thrust: 35100000, Isp: 263, ThrustVac: 35100000.0 * 304 / 263, IspSL: 263, IspVac: 304, // ADR 0070: F-1 263 s SL, 304 s vac, thrust rated at SL
+
 		MonopropMass: mono, MonopropCap: cap, RCSThrust: thr, RCSIsp: isp,
 		BallisticCoefficient: 8e-6, LaunchSpriteRowsPx: 24, LaunchSpriteWidthPx: 5, DiameterM: 10.06,
 		LaunchSpriteColor: "#F0EAD6", FuelType: FuelTypeKerolox, // #424 / ADR 0048 §4: widened colour spread
@@ -65,8 +66,8 @@ func TestNewFromLoadoutResolvedGolden(t *testing.T) {
 	for _, s := range sl.Stages {
 		dry += s.DryMass
 	}
-	if dry != 47260 {
-		t.Errorf("Falcon-9-Starlink-24 dry mass = %g, want 47260", dry)
+	if dry != 47360 {
+		t.Errorf("Falcon-9-Starlink-24 dry mass = %g, want 47360", dry)
 	}
 	mono, monoCap, rcsThr, rcsIsp := DefaultRCSLoadout(740)
 	for i := 2; i < 26; i++ {
@@ -80,6 +81,27 @@ func TestNewFromLoadoutResolvedGolden(t *testing.T) {
 	}
 	if math.Abs(mono-48.4) > 0.05 {
 		t.Errorf("Starlink monoprop = %g, want 48.4", mono)
+	}
+
+	// ADR 0065 S1: Lunar Relay Carrier x3 is the NTR tug under three Lunar
+	// Relays (280 kg dry, 8 kg argon, 0.17 N @ 2400 s, a 100,000 km relay).
+	lr := NewFromLoadout("Lunar-Relay-Carrier-3")
+	if len(lr.Stages) != 4 || lr.Stages[0].Name != "NTR Tug" {
+		t.Fatalf("Lunar-Relay-Carrier-3 stages = %d, want NTR Tug + 3", len(lr.Stages))
+	}
+	lmono, lcap, lthr, lisp := DefaultRCSLoadout(280)
+	for i := 1; i < 4; i++ {
+		s := lr.Stages[i]
+		if s.Name != "Lunar Relay" || s.DryMass != 280 || s.FuelMass != 8 || s.FuelCapacity != 8 ||
+			s.Thrust != 0.17 || s.Isp != 2400 || s.FuelType != FuelTypeArgon ||
+			s.MonopropMass != lmono || s.MonopropCap != lcap || s.RCSThrust != lthr || s.RCSIsp != lisp ||
+			s.CommandSource != CommandProbe || s.AntennaKind != AntennaRelay || s.AntennaRangeM != 1e8 ||
+			s.LaunchSpriteRowsPx != 1 || s.LaunchSpriteWidthPx != 1 {
+			t.Errorf("stage %d = %+v, want the Lunar Relay part", i, s)
+		}
+	}
+	if !reflect.DeepEqual(Loadouts["Lunar-Relay-Carrier-3"].NosePayloadPlan, []int{1, 1, 1}) {
+		t.Errorf("nose plan = %v, want [1 1 1]", Loadouts["Lunar-Relay-Carrier-3"].NosePayloadPlan)
 	}
 }
 
@@ -581,5 +603,48 @@ func TestNewFromStages(t *testing.T) {
 	c.Stages[0].FuelMass = 0
 	if sic.FuelMass == 0 {
 		t.Error("NewFromStages aliased the caller's stage slice")
+	}
+}
+
+// ADR 0067 decision 9 / S5: the LM-derived stages carry the LM's RCS figures,
+// 890 N on the lit stage and 287 kg of monoprop in total across the pair,
+// with no change to the published dry mass; Kern and Socket keep the
+// dry-mass scaling. Both build paths (loadout and picker module) agree.
+func TestLMDerivedStagesCarryLMRCS(t *testing.T) {
+	const wantN, wantKg = 890.0, 287.0
+	check := func(what string, d, a Stage) {
+		t.Helper()
+		if d.RCSThrust != wantN || a.RCSThrust != wantN {
+			t.Errorf("%s: RCS thrust %.0f / %.0f N, want %.0f", what, d.RCSThrust, a.RCSThrust, wantN)
+		}
+		if got := d.MonopropMass + a.MonopropMass; math.Abs(got-wantKg) > 0.05 {
+			t.Errorf("%s: monoprop %.2f kg across the pair, want %.0f", what, got, wantKg)
+		}
+		if d.MonopropCap != d.MonopropMass || a.MonopropCap != a.MonopropMass {
+			t.Errorf("%s: tanks not full", what)
+		}
+		if d.DryMass != 2500 || a.DryMass != 1200 {
+			t.Errorf("%s: dry mass %.0f / %.0f, want 2500 / 1200 (zero added)", what, d.DryMass, a.DryMass)
+		}
+	}
+	for _, id := range []string{LoadoutLanderID, "Lander-Crewed"} {
+		l := Loadouts[id]
+		check(id, l.Stages[0], l.Stages[1])
+	}
+	l := Loadouts[LoadoutApolloStackID]
+	check(LoadoutApolloStackID, l.Stages[3], l.Stages[4])
+	l = Loadouts["Apollo-TLI"]
+	check("Apollo-TLI", l.Stages[1], l.Stages[2])
+	m, _ := BuildModule(StageModuleLanderID)
+	check("lander module", m[0], m[1])
+	m, _ = BuildModule(StageModuleApolloCSMLMID)
+	check("csm-lm module", m[2], m[3])
+
+	// Kern: scaling unchanged.
+	for _, st := range Loadouts[LoadoutKernStackID].Stages {
+		_, _, thr, _ := DefaultRCSLoadout(st.DryMass)
+		if st.RCSThrust != thr {
+			t.Errorf("Kern %s: RCS thrust %.1f, want the scaled %.1f", st.Name, st.RCSThrust, thr)
+		}
 	}
 }

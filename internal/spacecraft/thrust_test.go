@@ -443,3 +443,117 @@ func TestBurnInertialHoldsTheNoseThroughTrims(t *testing.T) {
 		}
 	}
 }
+
+// ADR 0069 decision 6: with superdraco selected the manual engine reads 568 kN
+// at 235 s on the same tank, mass unchanged; a planted burn (ActiveBurn) and
+// the other modes stay on the Dracos; the swap is undone afterwards.
+func TestSuperDracoEngineFigures(t *testing.T) {
+	st, ok := BuildModule("dragon-crew")
+	if !ok {
+		t.Fatal("no dragon-crew")
+	}
+	s := &Spacecraft{Stages: st}
+	s.SyncFields()
+	mass := s.TotalMass()
+	if th, isp := s.ManualEngine(); th != 1600 || isp != 300 {
+		t.Fatalf("main engine %v N %v s, want 1600 N 300 s", th, isp)
+	}
+	s.EngineMode = EngineSuperDraco
+	if th, isp := s.ManualEngine(); th != 568000 || isp != 235 {
+		t.Errorf("superdraco %v N %v s, want 568000 N 235 s", th, isp)
+	}
+	s.OnSuperDraco(func() {
+		if s.Thrust != 568000 || s.Isp != 235 {
+			t.Errorf("inside the swap %v N %v s, want 568000 N 235 s", s.Thrust, s.Isp)
+		}
+	})
+	if s.Thrust != 1600 || s.Isp != 300 || s.TotalMass() != mass {
+		t.Errorf("after the swap %v N %v s %v kg, want 1600 N 300 s %v kg", s.Thrust, s.Isp, s.TotalMass(), mass)
+	}
+	t.Logf("hover TWR on Earth %.2f, dv %.0f m/s (wet %.0f kg)", 568000/(mass*9.80665), 235*g0*math.Log(mass/(mass-s.ActiveStageFuel())), mass)
+	s.ActiveBurn = &ActiveBurn{}
+	if th, _ := s.ManualEngine(); th != 1600 {
+		t.Errorf("planted burn with superdraco selected reads %v N, want the Dracos' 1600", th)
+	}
+	s.OnSuperDraco(func() {
+		if s.Thrust != 1600 {
+			t.Errorf("planted burn inside OnSuperDraco thrust %v, want 1600", s.Thrust)
+		}
+	})
+	// R9: a burn flies the engine it was planned on (ADR 0069 decision 8: N's
+	// own deorbit burn is planned on the SuperDracos, 1.6 kN cannot deorbit a
+	// Dragon), whatever the autopilot owns now.
+	s.Landing = &LandingAutopilot{Engaged: true}
+	if th, _ := s.ManualEngine(); th != 1600 {
+		t.Errorf("a main-engine burn under N reads %v N, want the Dracos' 1600", th)
+	}
+	s.ActiveBurn = &ActiveBurn{Engine: EngineSuperDraco}
+	if th, _ := s.ManualEngine(); th != 568000 {
+		t.Errorf("an N-planned burn reads %v N, want the SuperDracos' 568000", th)
+	}
+	s.Landing = nil // a hold key: the autopilot lets go, the burn keeps its engine
+	if th, _ := s.ManualEngine(); th != 568000 {
+		t.Errorf("an N-planned burn after the autopilot let go reads %v N, want 568000", th)
+	}
+	s.ActiveBurn, s.EngineMode = nil, EngineMain
+	s.Landing = &LandingAutopilot{Engaged: true, Nose: true} // the q nose hold owns no engine
+	if th, _ := s.ManualEngine(); th != 1600 {
+		t.Errorf("under the nose hold reads %v N, want the Dracos' 1600", th)
+	}
+}
+
+// WorksChute: the chute-then-engines landing needs a chute that is armed or
+// open, landing engines, and air (ADR 0069 decision 8).
+func TestWorksChuteNeedsChuteEnginesAndAir(t *testing.T) {
+	st, _ := BuildModule("dragon-crew")
+	s := &Spacecraft{Stages: st, Primary: bodies.CelestialBody{Atmosphere: &bodies.Atmosphere{}}}
+	s.SyncFields()
+	for state, want := range map[ChuteState]bool{ChuteStowed: false, ChuteArmed: true, ChuteDeployed: true, ChuteCut: false} {
+		s.ChuteState = state
+		if got := s.WorksChute(); got != want {
+			t.Errorf("chute %v: WorksChute %v, want %v", state, got, want)
+		}
+	}
+	s.ChuteState = ChuteArmed
+	s.CanSoftLand = false
+	if s.WorksChute() {
+		t.Error("a chute capsule with no landing engine works the chute")
+	}
+	s.CanSoftLand = true
+	s.Primary.Atmosphere = nil
+	if s.WorksChute() {
+		t.Error("an airless body works the chute")
+	}
+}
+
+// TestPlantedBurnDirectionIgnoresTrims pins #1037 at the closure and
+// direction level: planted variants give the untrimmed direction whatever
+// the trims are (and match a zero-trim craft), while the manual variants
+// still take the trim.
+func TestPlantedBurnDirectionIgnoresTrims(t *testing.T) {
+	systems, _ := bodies.LoadAll()
+	earth := systems[0].FindBody("Earth")
+	sc := NewInLEO(*earth)
+	mu := earth.GravitationalParameter()
+	z := orbital.Vec3{}
+	untrimmed := sc.BurnDirectionUntrimmedWithTargetAtt(BurnSurfacePrograde, z, z, z)
+	thrustDir := func(fn func(r, v orbital.Vec3, t float64) orbital.Vec3) orbital.Vec3 {
+		r := sc.State.R
+		g := r.Scale(-mu / (r.Norm() * r.Norm() * r.Norm()))
+		a := fn(r, sc.State.V, 0).Sub(g)
+		return a.Scale(1 / a.Norm())
+	}
+	for _, trim := range []float64{0, math.Pi / 2} { // zero is the equal case
+		sc.HeadingTrim, sc.PitchTrim = trim, trim/3
+		if d := sc.BurnDirectionPlantedAtt(BurnSurfacePrograde, z, z, z, 0, z); d.Sub(untrimmed).Norm() > 1e-9 {
+			t.Errorf("trim %.2f: planted direction %+v, want untrimmed %+v", trim, d, untrimmed)
+		}
+		if d := thrustDir(sc.ThrustAccelFnPlantedAtt(BurnSurfacePrograde, mu, 1, z, z, z)); d.Sub(untrimmed).Norm() > 1e-6 {
+			t.Errorf("trim %.2f: planted thrust %+v, want untrimmed %+v", trim, d, untrimmed)
+		}
+		manual := sc.BurnDirectionWithTargetAtt(BurnSurfacePrograde, z, z, z)
+		if moved := manual.Sub(untrimmed).Norm() > 1e-6; moved != (trim != 0) {
+			t.Errorf("trim %.2f: manual direction moved=%v", trim, moved)
+		}
+	}
+}

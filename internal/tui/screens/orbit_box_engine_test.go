@@ -148,7 +148,7 @@ func TestEngineBoxNodeRowBrakingStartOutranksQueuedNode(t *testing.T) {
 		t.Fatal("setup: expected a resolvable braking start for this descent (matches launch_descent_cache_test.go's own fixture)")
 	}
 	lines := v.buildEngineBox(w)
-	if !strings.Contains(lines[3], "braking burn") {
+	if !strings.Contains(lines[3], "brake at") || !strings.Contains(lines[3], "rsv 10%") {
 		t.Errorf("node row = %q, want the braking-start line to win over the queued node", lines[3])
 	}
 }
@@ -447,5 +447,159 @@ func TestEngineBoxRaiseForms(t *testing.T) {
 	w.SetActiveCraftIdx(len(w.Crafts) - 1)
 	if got := title(); got != "ENGINE" {
 		t.Errorf("badge on a vessel with no order: %q", got)
+	}
+}
+
+// ADR 0069 decision 6: TWR reads the selected engine. A Dragon on Earth's
+// pad-free orbit reads its Dracos in main and 568 kN of SuperDracos in mode
+// superdraco; the ENGINE box fits its width with "superdraco" in mode:.
+func TestEngineBoxTWRReadsTheSuperDracos(t *testing.T) {
+	v := NewOrbitView(launchThemeForTest())
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatalf("NewWorld: %v", err)
+	}
+	c := w.ActiveCraft()
+	st, _ := spacecraft.BuildModule("dragon-crew")
+	c.Stages = st
+	c.DecouplePlan = nil
+	c.SyncFields()
+	c.Throttle = 1
+	g := c.Primary.GravitationalParameter() / (c.Primary.RadiusMeters() * c.Primary.RadiusMeters())
+	main := fmt.Sprintf("%.2f", 1600/(c.TotalMass()*g))
+	super := fmt.Sprintf("%.2f", 568000/(c.TotalMass()*g))
+	if lines := v.buildEngineBox(w); !strings.Contains(lines[2], main) {
+		t.Errorf("main TWR row %q, want %s", lines[2], main)
+	}
+	c.EngineMode = spacecraft.EngineSuperDraco
+	lines := v.buildEngineBox(w)
+	if !strings.Contains(lines[2], super) || !strings.Contains(lines[1], "superdraco") {
+		t.Errorf("superdraco rows %q / %q, want TWR %s and mode superdraco", lines[2], lines[1], super)
+	}
+	for _, l := range lines {
+		if lipgloss.Width(l) > tierTopLeftWidth {
+			t.Errorf("row %q is %d cells, over the box's %d", l, lipgloss.Width(l), tierTopLeftWidth)
+		}
+	}
+}
+
+// ADR 0071 decision 7 (#1023): the TWR row's eng: cell reads lit/total on a
+// vessel flying a counting landing burn, ends at cell 44 of the box (the value
+// column of mode: above it), and is absent on every other vessel and before
+// the brake lights.
+func TestEngineBoxEngCellOnACountingLandingBurn(t *testing.T) {
+	v := NewOrbitView(launchThemeForTest())
+	w := descendingMoonCraft(t, 20_000, 120)
+	c := w.ActiveCraft()
+	twr := func() string { return v.buildEngineBox(w)[2] }
+	if row := twr(); strings.Contains(row, "eng:") {
+		t.Errorf("unmarked lander TWR row %q carries eng:", row)
+	}
+	c.Stages[0].LandingThrottle = 3.0 / 9
+	c.Landing = &spacecraft.LandingAutopilot{Engaged: true, Phase: spacecraft.PhaseCoast}
+	if row := twr(); strings.Contains(row, "eng:") {
+		t.Errorf("before the brake lights TWR row %q carries eng:", row)
+	}
+	c.Landing.Phase = spacecraft.PhaseBrake
+	row := twr()
+	if !strings.HasSuffix(row, "eng:   3/9") || lipgloss.Width(row) != 44 {
+		t.Errorf("counting landing burn TWR row %q is %d cells, want it ending eng:   3/9 at cell 44", row, lipgloss.Width(row))
+	}
+	if i := strings.Index(row, "eng:"); i != strings.Index(v.buildEngineBox(w)[1], "mode:") {
+		t.Errorf("eng: at %d, want under mode: at %d", i, strings.Index(v.buildEngineBox(w)[1], "mode:"))
+	}
+	c.Stages[0].LandingThrottle = 0.4 // no count of nine
+	if row := twr(); strings.Contains(row, "eng:") {
+		t.Errorf("a throttle that is no count wrote %q", row)
+	}
+}
+
+// shipClimbWorld is a Falcon 9 + Dragon on the pad with a drone ship set, throttle
+// up and the burn started; step flies one tick of the 9.0 s-kick climb of
+// TestRecoveryFlatClimbCutoffNeverLeavesARefusedDrop (the standard one: a landing
+// works from about T+2:07).
+func shipClimbWorld(t *testing.T) (w *sim.World, c *spacecraft.Spacecraft, step func()) {
+	t.Helper()
+	deg := math.Pi / 180
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Crafts, w.ActiveCraftIdx = nil, -1
+	c, err = w.SpawnCraft(sim.SpawnSpec{LoadoutID: "Falcon-9-Dragon", ParentBodyID: "earth", Launchpad: true,
+		Latitude: sim.DefaultLaunchpadLatitude, LongitudeOffset: sim.DefaultLaunchpadLongitudeEast,
+		Recover: []sim.RecoverPick{{Mode: spacecraft.RecoverShip, ShipKm: sim.RecoveryShipDefaultKm}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.RecomputeCommGraph()
+	c.Throttle, c.EngineMode, c.AttitudeMode = 1, spacecraft.EngineMain, spacecraft.BurnRadialOut
+	w.StartManualBurn()
+	t0 := w.Clock.SimTime
+	return w, c, func() {
+		switch el := w.Clock.SimTime.Sub(t0).Seconds(); {
+		case el >= 9 && el < 11:
+			c.PitchTrim = deg
+		case el >= 11 && c.AttitudeMode == spacecraft.BurnRadialOut:
+			c.AttitudeMode = spacecraft.BurnSurfacePrograde
+		case el >= 14 && el < 111:
+			c.PitchTrim = 0
+		case el >= 111 && el < 124:
+			c.PitchTrim = -math.Ceil((el-111)/1.3+0.01) * deg
+		case el >= 124:
+			c.PitchTrim = -10 * deg
+		}
+		w.Tick()
+	}
+}
+
+// ADR 0071 decision 6 (#1022): while a ship-set stage burns and no landing works
+// the badge counts to the empty tank, `· core 100% DRY T-2m41s`; from the tick a
+// landing works it reads the cutoff clock, `· core 100% T-12s` (bare while only the
+// three-engine plan stands and no cutoff is predicted yet), and never DRY T-. The
+// tick the first plan stands (the equal case) is checked on each side of the switch.
+func TestEngineBoxBadgeCountsToDryUntilALandingWorks(t *testing.T) {
+	v := NewOrbitView(launchThemeForTest())
+	w, c, step := shipClimbWorld(t)
+	dry, cut, flips := 0, 0, 0
+	was := false
+	for i := 0; i < 20000 && c.Stages[0].HeldKg == 0 && c.ManualBurn != nil; i++ {
+		step()
+		if c.Stages[0].HeldKg > 0 { // the cutoff itself: the badge reads MECO
+			break
+		}
+		works := w.RecoveryLandingWorks(c)
+		badge := v.engineBoosterBadge(w, c)
+		if works != was {
+			flips++
+		}
+		was = works
+		switch secs, haveClock := w.RecoveryCutIn(c); {
+		case !works:
+			dry++
+			tank, _ := c.StageTimeToDry(0, c.EffectiveThrottle())
+			if want := " · core 100% DRY " + readout.Countdown(time.Duration(tank*float64(time.Second))); badge != want {
+				t.Fatalf("tick %d: no landing works, badge %q, want the tank's clock %q", i, badge, want)
+			}
+			if dry == 1 { // F3: under the landing autopilot it is a dropped stage on its way down
+				c.Landing = &spacecraft.LandingAutopilot{Engaged: true}
+				if b := v.engineBoosterBadge(w, c); strings.Contains(b, "DRY T-") {
+					t.Fatalf("a stage under the landing autopilot reads %q, want no DRY T-", b)
+				}
+				c.Landing = nil
+			}
+		case haveClock:
+			cut++
+			if want := " · core 100% " + readout.Countdown(time.Duration(secs*float64(time.Second))); badge != want {
+				t.Fatalf("tick %d: a landing works, badge %q, want the cutoff clock %q", i, badge, want)
+			}
+		default:
+			if badge != " · core 100%" {
+				t.Fatalf("tick %d: a landing works with no cutoff predicted, badge %q, want it bare", i, badge)
+			}
+		}
+	}
+	if dry == 0 || cut == 0 || flips != 1 {
+		t.Errorf("climb read DRY T- on %d ticks, the cutoff clock on %d, switched %d times; want both and one switch", dry, cut, flips)
 	}
 }

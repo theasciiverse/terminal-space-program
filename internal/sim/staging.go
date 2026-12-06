@@ -103,6 +103,9 @@ func (w *World) StageActive(craftIdx int) (newActiveIdx, jettisonedIdx int, err 
 	if BoosterSolidsLit(c) {
 		return 0, 0, ErrStageSolidsLit
 	}
+	// ADR 0073 decision 4 (staging too): what is left must not keep a spiral
+	// ordered for the stack that was; the same stop and flash as U.
+	w.StopRaise(craftIdx)
 	vesselName := c.Name // a booster pair is named for the vessel at the press, before the rename below
 
 	// Pop the bottom `groupSize` stages (Stages[:groupSize]) and build
@@ -114,7 +117,11 @@ func (w *World) StageActive(craftIdx int) (newActiveIdx, jettisonedIdx int, err 
 	// resharing c.Stages so the jettisoned craft and the active craft
 	// don't alias the same underlying array.
 	dropped := append([]spacecraft.Stage(nil), c.Stages[:groupSize]...)
+	for i := range dropped {
+		dropped[i].ReleaseReserve() // decision 15: the reserve held at cutoff goes back in the tank
+	}
 	c.Stages = c.Stages[groupSize:]
+	delete(w.recRT, c.ID) // the cutoff solver's state is the dropped stage's, not the vessel's (#1040)
 	// Advance the plan positionally — this press consumed its head
 	// entry. A released multi-stage craft inherits no plan (set in
 	// buildJettisonedCraft), so its boundaries fall back to single-pop.
@@ -147,8 +154,9 @@ func (w *World) StageActive(craftIdx int) (newActiveIdx, jettisonedIdx int, err 
 	// matching reality once stages decouple. Skip when the new
 	// bottom stage has no name set (defensive — real loadouts
 	// always populate Stages[i].Name).
-	if c.Stages[0].Name != "" {
-		c.Name = c.Stages[0].Name
+	// Named for the lit stage: an inert stage under it (a Dragon's trunk) is cargo, not the vessel.
+	if n := c.Stages[spacecraft.LitStageIdx(c.Stages)].Name; n != "" {
+		c.Name = n
 	}
 
 	// ADR 0058 decision 5: a marked stage models a pair of boosters, so
@@ -161,6 +169,7 @@ func (w *World) StageActive(craftIdx int) (newActiveIdx, jettisonedIdx int, err 
 			w.stampCraftID(b)
 			w.Crafts = append(w.Crafts, b)
 			jettisonedIdx = len(w.Crafts) - 1
+			w.flyHome(b) // ADR 0069 decision 12: a stage with a recovery place goes there by itself
 		}
 	} else {
 		jettisoned := buildJettisonedCraft(dropped, c)
@@ -169,6 +178,9 @@ func (w *World) StageActive(craftIdx int) (newActiveIdx, jettisonedIdx int, err 
 		w.stampCraftID(jettisoned) // the jettisoned stage is a new vessel (ADR 0012)
 		w.Crafts = append(w.Crafts, jettisoned)
 		jettisonedIdx = len(w.Crafts) - 1
+		if groupSize == 1 {
+			w.flyHome(jettisoned)
+		}
 	}
 
 	// Active craft stays in place (the player keeps flying the
@@ -253,6 +265,7 @@ func buildJettisonedCraft(stages []spacecraft.Stage, parent *spacecraft.Spacecra
 		BallisticCoefficient: spacecraft.DefaultBallisticCoefficient,
 		Stages:               append([]spacecraft.Stage(nil), stages...),
 		Primary:              parent.Primary,
+		LiftoffSimTime:       parent.LiftoffSimTime, // a dropped stage flies the mission's clock (T+)
 		// v0.16 / ADR 0015: a popped passive stage stays in the parent's
 		// System (no interstellar staging).
 		SystemIdx: parent.SystemIdx,
@@ -434,6 +447,7 @@ func splitBoosterStage(s spacecraft.Stage) [2]spacecraft.Stage {
 	s.FuelMass /= 2
 	s.FuelCapacity /= 2
 	s.Thrust /= 2
+	s.ThrustVac /= 2
 	s.MonopropMass /= 2
 	s.MonopropCap /= 2
 	s.RCSThrust /= 2
@@ -441,7 +455,10 @@ func splitBoosterStage(s spacecraft.Stage) [2]spacecraft.Stage {
 	s.HoldKg /= 2
 	s.LaunchSpriteWidthPx = max(1, s.LaunchSpriteWidthPx/2) // one side column of the pair (decision 10)
 	s.LitWithAbove = false
-	s.CommandSource = spacecraft.CommandNone
+	s.BoosterHalf = true // the mark a save keeps (schema 25)
+	if !(s.CanSoftLand && s.Thrust > 0 && spacecraft.IsCommandSource(s.CommandSource)) {
+		s.CommandSource = spacecraft.CommandNone
+	}
 	return [2]spacecraft.Stage{s, s}
 }
 

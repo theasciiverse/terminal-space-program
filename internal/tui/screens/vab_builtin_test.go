@@ -3,6 +3,7 @@ package screens
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -227,9 +228,10 @@ func TestVABBuiltInTotalDVIsLauncherOnly(t *testing.T) {
 		id   string
 		want float64
 	}{
-		{"Falcon-9-Starlink-24", 9610},
+		{"Falcon-9-Starlink-24", 9596},
 		{"Saturn-V", 18872},
 		{"Comsat-Carrier-3", 10515},
+		{"Lunar-Relay-Carrier-3", 11891},
 	} {
 		v := subVAB(t)
 		v.HandleKey("o")
@@ -241,6 +243,48 @@ func TestVABBuiltInTotalDVIsLauncherOnly(t *testing.T) {
 		out := v.Render(140, 40)
 		if want := fmt.Sprintf("Σ Δv: %.0f m/s", tc.want); !strings.Contains(out, want) && !strings.Contains(out, fmt.Sprintf("%.0f m/s", tc.want)) {
 			t.Errorf("%s: render lacks %q:\n%s", tc.id, want, out)
+		}
+	}
+}
+
+// ADR 0064 decision 7 guard 9: Falcon Heavy opens from the built-ins with the
+// three header lines of the ADR (Σ Δv 16946, the pair marked, core Δv 0).
+func TestVABFalconHeavyBuiltInHeaders(t *testing.T) {
+	v := subVAB(t)
+	v.HandleKey("o")
+	moveLoadTo(t, v, "Falcon-Heavy")
+	v.HandleKey("enter")
+	if s := v.Stats(); math.Abs(s.TotalDV-16946) > 2 {
+		t.Errorf("Σ Δv = %.0f, want 16946 ±2", s.TotalDV)
+	}
+	for i, want := range []string{
+		`^\s*S1  Side Boosters · 15214kN@282s · Δv 5590 · lights with S2`,
+		`^\s*S2  F9-S1 · 7607kN@282s · Δv 0$`,
+		`^\s*S3  F9-S2 · 981kN@348s · Δv 11357$`,
+	} {
+		if h := header(v, i); !regexp.MustCompile(want).MatchString(h) {
+			t.Errorf("S%d header = %q, want match %s", i+1, h, want)
+		}
+	}
+}
+
+// ADR 0073 decision 8 / S4 guard 3: an engine under 1 kN prints newtons in the
+// stage header; 1 kN and up is unchanged.
+func TestVABStageHeaderNewtonsUnderOneKN(t *testing.T) {
+	for id, want := range map[string]struct {
+		stage int
+		re    string
+	}{
+		"Gateway":              {0, `^\s*S1  PPE · 2\.33N@2670s · Δv 4628`},
+		"Europa-Clipper":       {0, `^\s*S1  Europa Clipper · 220N@297s · Δv 1872`},
+		"Falcon-9-Starlink-24": {2, `^\s*S3  Starlink · 0\.17N@2400s · Δv 628`},
+	} {
+		v := subVAB(t)
+		v.HandleKey("o")
+		moveLoadTo(t, v, id)
+		v.HandleKey("enter")
+		if h := header(v, want.stage); !regexp.MustCompile(want.re).MatchString(h) {
+			t.Errorf("%s S%d header = %q, want match %s", id, want.stage+1, h, want.re)
 		}
 	}
 }

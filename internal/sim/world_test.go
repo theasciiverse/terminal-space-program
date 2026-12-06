@@ -9,6 +9,7 @@ import (
 	"github.com/jasonfen/terminal-space-program/internal/missions"
 	"github.com/jasonfen/terminal-space-program/internal/orbital"
 	"github.com/jasonfen/terminal-space-program/internal/physics"
+	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
 )
 
 // TestWorldSpawnsSpacecraft: NewWorld places the craft in a valid LEO
@@ -34,6 +35,7 @@ func TestWorldSpawnsSpacecraft(t *testing.T) {
 // orbits, SMA drift < 1%. Mirrors verlet_test but through the world-tick
 // path, which is what the TUI exercises.
 func TestWorldIntegrationStableOverOrbits(t *testing.T) {
+	slowTest(t)
 	w, _ := NewWorld()
 	mu := w.ActiveCraft().Primary.GravitationalParameter()
 	r0 := w.ActiveCraft().State.R.Norm()
@@ -426,12 +428,13 @@ func TestNewWorldDefaults(t *testing.T) {
 	}
 }
 
-
 // ADR 0062 decision 2: the tick a pad vessel lifts off is stamped. Equal case
 // (#716): thrust exactly equal to weight stays seated and unstamped; the very
 // next representable thrust lifts and stamps.
 func TestLiftoffStampsSimTime(t *testing.T) {
 	w, c := padSaturn(t, 1)
+	// the tick sets the engine for the pad's air (ADR 0070); do it first so the bisection below is what flies
+	c.SetAmbient(physics.PressureRatio(c.Primary, c.Altitude()))
 	// Bisect to adjacent float64s: lo cannot lift, hi can. That is TWR == 1.
 	lo, hi := c.Thrust*0.5, c.Thrust*2
 	for math.Nextafter(lo, hi) < hi {
@@ -469,5 +472,133 @@ func TestLiftoffStampsSimTime(t *testing.T) {
 	}
 	if !c.LiftoffSimTime.Equal(w.Clock.SimTime) {
 		t.Errorf("LiftoffSimTime = %v, want the clock of the lifting tick %v", c.LiftoffSimTime, w.Clock.SimTime)
+	}
+}
+
+// A coast through dense air lands at the same point at every warp: the entry
+// does not depend on the tick (ADR 0069 slice 9). A Dragon with no chute
+// falls from 200 km on an orbit whose periapsis is 5 km under the ground; at
+// 1x it flies 0.05 s steps and at 10x and up 0.5 s ones, which landed it 1 km
+// apart while the drag was read at a half-step velocity. 15 m is twice the
+// 8 m the 0.5 s step still leaves.
+func TestBallisticEntryLandsTheSameAtEveryWarp(t *testing.T) {
+	var lat0, lon0 float64
+	for idx, f := range WarpFactors[:4] {
+		w, c := dragonFromOrbit(t, "earth", 200e3)
+		noChute(c)
+		grazing(c)
+		w.Clock.WarpIdx = idx
+		for i := 0; i < 4*3600*20 && !c.Landed && !c.Crashed; i++ {
+			w.Tick()
+		}
+		if idx == 0 {
+			lat0, lon0 = c.LandedLatDeg, c.LandedLonDeg
+		}
+		if d := HaversineM(c.LandedLatDeg, c.LandedLonDeg, lat0, lon0, c.Primary.RadiusMeters()); d > 15 { // equal case: 15 m is within
+			t.Errorf("%vx: the ballistic entry lands %.1f m from the 1x one, want within 15 m", f, d)
+		}
+	}
+}
+
+// A planted burn spends the same propellant for its dv at every warp: a
+// thrusting tick steps at most the 1x tick, because thrust acceleration is held
+// at the step's start mass. N's 159 m/s deorbit burn on the SuperDracos used
+// 0.5 % more propellant at 10x (0.5 s steps) than at 1x for the same dv, and the
+// lighter vessel flew a different entry (48 m at the stop point).
+func TestPlantedBurnSpendsTheSamePropellantAtEveryWarp(t *testing.T) {
+	var used1 float64
+	for idx := 0; idx < 2; idx++ {
+		w, c := dragonFromOrbit(t, "earth", 200e3)
+		noChute(c)
+		if _, err := w.PlanDeorbitAndEngage(); err != nil {
+			t.Fatal(err)
+		}
+		w.Clock.WarpIdx = idx
+		fuel0, burning := c.ActiveStageFuel(), false
+		for i := 0; i < 3600*20 && !(burning && c.ActiveBurn == nil); i++ {
+			w.Tick()
+			burning = burning || c.ActiveBurn != nil
+		}
+		used := fuel0 - c.ActiveStageFuel()
+		if idx == 0 {
+			used1 = used
+		} else if math.Abs(used-used1)/used1 > 0.001 { // equal case: 0.1 % is within
+			t.Errorf("%vx: the burn used %.1f kg, 1x used %.1f", WarpFactors[idx], used, used1)
+		}
+	}
+}
+
+// Warp held at max through a Dragon landing (ADR 0069): the descent used to sit
+// at 1x for the air entry (30 s), 10x under the chute cap, and 1x again for the
+// fall and the whole canopy (the drag-free conic said it landed in 18 s; it
+// takes 225 s). 379 s on Earth and 160 s on Mars. The fall bound inside the air
+// (alt over max(speed, terminal speed)) and a 1 s air-entry lead bring it to
+// ~15 s. Budgets sit between the two with room for tuning: 40 s total, 20 s
+// above the air, and over 100x under an Earth canopy from 1.7 km to 600 m
+// (the bound there is 250 to 400x).
+func TestDragonFlightRealTimeAtHeldWarp(t *testing.T) {
+	for _, body := range []string{"earth", "mars"} {
+		w, c := dragonFromOrbit(t, body, map[string]float64{"earth": 200e3, "mars": 150e3}[body])
+		if _, err := w.PlanDeorbitAndEngage(); err != nil {
+			t.Fatal(err)
+		}
+		w.Clock.WarpIdx = len(WarpFactors) - 1
+		cutoff := c.Primary.Atmosphere.CutoffAltitude
+		real, aboveAir, minCanopy := 0.0, 0.0, math.Inf(1)
+		for i := 0; i < 6*3600*20 && !c.Landed && !c.Crashed; i++ {
+			eff, alt := w.clampedWarp(), c.Altitude()
+			real += w.Clock.BaseStep.Seconds()
+			if alt >= cutoff {
+				aboveAir += w.Clock.BaseStep.Seconds()
+			}
+			if body == "earth" && c.ChuteState == spacecraft.ChuteDeployed && alt < 1700 && alt > 600 && eff < minCanopy {
+				minCanopy = eff
+			}
+			w.Tick()
+		}
+		t.Logf("%s: %.0f s real, %.0f s above the air, slowest canopy tick %.0fx", body, real, aboveAir, minCanopy)
+		if !c.Landed || real >= 40 || aboveAir >= 20 {
+			t.Errorf("%s: landed=%v in %.0f s real (want under 40), %.0f s above the air (want under 20)", body, c.Landed, real, aboveAir)
+		}
+		if body == "earth" && minCanopy <= 100 {
+			t.Errorf("earth canopy ran at %.0fx at its slowest between 1.7 km and 600 m, want over 100x", minCanopy)
+		}
+	}
+}
+
+// ADR 0070: a first stage climbing out of the air gains Isp and thrust along a
+// fixed mass flow; the integrator's fuel debit is that flow.
+func TestFirstStageGainsIspAndThrustAsTheAirThins(t *testing.T) {
+	w := mustWorld(t)
+	c, err := w.SpawnCraft(SpawnSpec{LoadoutID: "Falcon-9", ParentBodyID: "earth", Launchpad: true,
+		Latitude: DefaultLaunchpadLatitude, LongitudeOffset: DefaultLaunchpadLongitudeEast})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.ActiveCraftIdx = len(w.Crafts) - 1
+	w.Tick()
+	if math.Abs(c.Isp-282) > 1.5 { // the pad's air is 1.009 of Earth's sea level in the density model
+		t.Fatalf("pad Isp = %v, want about 282", c.Isp)
+	}
+	flow := c.Thrust / (c.Isp * 9.80665)
+	c.Stages[0].FuelMass = c.Stages[0].FuelCapacity * 0.5
+	c.State.R = c.State.R.Unit().Scale(c.Primary.RadiusMeters() + 80000) // above the air
+	c.Landed, c.OnPad = false, false
+	w.integrateOneCraft(c, w.Clock.BaseStep)
+	if math.Abs(c.Isp-311) > 0.05 || c.Thrust <= 7607000*1.09 {
+		t.Errorf("above the air: %v s %v N, want 311 s and over 9 percent more thrust than the pad's", c.Isp, c.Thrust)
+	}
+	if got := c.Thrust / (c.Isp * 9.80665); math.Abs(got-flow) > 1e-6*flow {
+		t.Errorf("mass flow %v, want the pad's %v", got, flow)
+	}
+}
+
+// slowTest skips a >=1 s test under -short. nixpkgs builds with -short so
+// internal/sim stays under Go's 10 min limit on Hydra; CI runs everything
+// and fails on any skip.
+func slowTest(t *testing.T) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("slow; skipped under -short")
 	}
 }

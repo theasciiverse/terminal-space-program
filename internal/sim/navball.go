@@ -71,6 +71,10 @@ func (w *World) NavballBasis() (NavballBasis, bool) {
 	if nav == NavTarget && !w.HasRelativeTarget() {
 		nav = NavOrbit
 	}
+	// NavSite (ADR 0067): the landing frame shows the local-horizon sphere.
+	if nav == NavSite {
+		nav = NavSurface
+	}
 	// NavPort (ADR 0053): the ball is framed on the target's relative
 	// velocity exactly as in NavTarget, so the sphere does not lurch when
 	// the pilot steps from TGT to PORT; a vanished port degrades to orbit.
@@ -466,7 +470,7 @@ func (w *World) NavballMarkers() []render.NavballMarker {
 				continue
 			}
 		}
-		dir := active.BurnDirectionPlaneAware(n.Mode, nrT, nvT, n.PlaneChangeRad)
+		dir := active.BurnDirectionPlantedAtt(n.Mode, nrT, nvT, orbital.Vec3{}, n.PlaneChangeRad, orbital.Vec3{}) // the burn flies untrimmed (#1037)
 		if dir.Norm() == 0 {
 			continue
 		}

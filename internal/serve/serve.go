@@ -32,6 +32,7 @@ import (
 	"github.com/jasonfen/terminal-space-program/internal/relay"
 	"github.com/jasonfen/terminal-space-program/internal/save"
 	"github.com/jasonfen/terminal-space-program/internal/sessiondir"
+	"github.com/jasonfen/terminal-space-program/internal/settings"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
 	"github.com/jasonfen/terminal-space-program/internal/tui"
 )
@@ -80,6 +81,9 @@ type Config struct {
 // run their own game. The listener is bound in New so port conflicts
 // surface before the host's own TUI takes the screen.
 type Server struct {
+	// reportMu orders report-file writes against forgetReport (ADR 0066
+	// decision 14): a queued write must not recreate a purged owner's file.
+	reportMu sync.Mutex
 	// restarting is set when SIGTERM starts a restart, so the host's own tick
 	// (the only goroutine that may read its World) saves it before exit.
 	restarting atomic.Bool
@@ -88,6 +92,7 @@ type Server struct {
 	store      *sessiondir.Store
 	relay      *relay.Store
 	dock       *relay.DockLedger
+	sites      *relay.SiteLedger // ADR 0066 decision 5; flushed under persistMu
 	presence   *presence
 	chat       *chatRing
 
@@ -173,6 +178,10 @@ type Server struct {
 	// some later, unrelated transition to happen to carry the state out.
 	// Guarded by persistMu, which every flush already takes.
 	dockPersistFailed bool
+
+	// sitePersistFailed is dockPersistFailed's twin for the site ledger.
+	// Guarded by persistMu.
+	sitePersistFailed bool
 }
 
 // DefaultHostKeyPath returns the per-host SSH identity path, sibling
@@ -213,7 +222,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("serve: enroll host: %w", err)
 	}
 	srv := &Server{
-		store: store, relay: relay.NewStore(), dock: relay.NewDockLedger(),
+		store: store, relay: relay.NewStore(), dock: relay.NewDockLedger(), sites: relay.NewSiteLedger(),
 		presence: newPresence(), chat: newChatRing(), ver: newVersionSurface(),
 		live: newSessionRegistry(), sweepEvery: defaultSweepEvery, reprieveWindow: defaultReprieveWindow,
 		reclaimWait: defaultReclaimWait, awayAfter: defaultAwayAfter,
@@ -235,6 +244,14 @@ func New(cfg Config) (*Server, error) {
 		}
 		srv.dock.SeedFull(dockLinksToSnapshots(m.Docks), systems)
 	}
+	// ADR 0066 decision 5: every player's flags and wrecks come back.
+	if m, err := store.Meta(); err == nil {
+		srv.sites.Seed(siteLinksToRecords(m.Sites))
+	}
+	// ADR 0066 decision 14: every player's last report comes back from
+	// reports/ with its owner offline (nobody has connected yet). The host is
+	// skipped: its world is fresh every start and reports itself.
+	srv.seedReports()
 	// The host plays in-process and is online for the session's whole
 	// life — no join chip for them (serve start isn't a "moment").
 	srv.presence.markOnline(sessiondir.HostFingerprint)
@@ -307,7 +324,11 @@ func (s *Server) Serve() error {
 	// release tag, on the production host — announces itself to every session
 	// before the listener drains, instead of arriving as a silent yank.
 	go s.watchRestartSignals(stop)
-	defer close(stop)
+	// Wait for the report writer on the way out: a write still in flight would
+	// land in reports/ after Serve returned (and under a test's temp-dir cleanup).
+	reportsDone := make(chan struct{})
+	go func() { defer close(reportsDone); s.persistReports(stop) }()
+	defer func() { close(stop); <-reportsDone }()
 	err := s.ssh.Serve(s.ln)
 	if err != nil && !errors.Is(err, ssh.ErrServerClosed) {
 		return err
@@ -531,6 +552,17 @@ func (s *Server) newGuestApp(fp string) (*tui.App, error) {
 		}
 		s.ackPersisted(fp, w)
 		return nil
+	})
+	var look settings.Look
+	if p, err := s.store.FindPlayer(fp); err == nil {
+		look = settings.Look(p.Look)
+	}
+	app.SetGuestLook(look, func(l settings.Look) error {
+		err := s.store.SetLook(fp, string(l))
+		if err != nil {
+			log.Printf("save: %s's look not saved: %v", s.nameFor(fp), err)
+		}
+		return err
 	})
 	return app, nil
 }

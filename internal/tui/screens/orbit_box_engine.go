@@ -32,7 +32,7 @@ import (
 func (v *OrbitView) buildEngineBox(w *sim.World) []string {
 	c := w.ActiveCraft()
 	title := v.theme.Primary.Render("ENGINE") + v.vesselBurnBadge(w) + v.vesselRaiseBadge(c)
-	title += v.engineBoosterBadge(c)
+	title += v.engineBoosterBadge(w, c)
 	title = v.engineTitleWithQueue(title, w, c)
 	if c == nil {
 		return []string{
@@ -101,6 +101,9 @@ func (v *OrbitView) engineTitleWithQueue(title string, w *sim.World, c *spacecra
 // decision 6).
 func (v *OrbitView) engineThrottleLabelAt(w *sim.World, c *spacecraft.Spacecraft, throttle float64) string {
 	base := fmt.Sprintf("%.0f%%", throttle*100)
+	if c.CoreAuto() && c.EffectiveThrottleTarget() != spacecraft.ThrottleBoosters {
+		base += " (auto)" // the Falcon Heavy hold: the core flies 60 % until BECO
+	}
 	if sim.StackDryArmed(c) {
 		// #466 (G5 Q1): the throttle is a standing order; the lit tank is
 		// dry, so say so. [space] relights the next engine at this setting.
@@ -125,6 +128,9 @@ func (v *OrbitView) engineThrottleLabelAt(w *sim.World, c *spacecraft.Spacecraft
 // with one throttle), core:, boosters:. The one deliberate exception to
 // ADR 0051's fixed labels; the label is the selector's state.
 func engineThrottleTarget(c *spacecraft.Spacecraft) (label string, throttle float64) {
+	if c.CoreAuto() && c.EffectiveThrottleTarget() == spacecraft.ThrottleAll {
+		return "core:", c.EffectiveThrottle()
+	}
 	switch c.EffectiveThrottleTarget() {
 	case spacecraft.ThrottleCore:
 		return "core:", c.EffectiveThrottle()
@@ -141,30 +147,54 @@ func engineThrottleTarget(c *spacecraft.Spacecraft) (label string, throttle floa
 // the percentage pads to four cells so the clock keeps its column. The
 // clock is the group's lowest lit tank at its own flow; nothing is shown
 // for a group at 0%.
-func (v *OrbitView) engineBoosterBadge(c *spacecraft.Spacecraft) string {
-	if c == nil || !sim.StackMidBurn(c) {
+//
+// With a recovery place set on the bottom stage (ADR 0069 decision 15) the
+// stage cuts off at its landing reserve: its clock counts to the cutoff once
+// the climb has found the window, and where DRY reads the call-out reads, BECO
+// for side boosters and MECO for the core. A lone stage reads as the core.
+func (v *OrbitView) engineBoosterBadge(w *sim.World, c *spacecraft.Spacecraft) string {
+	if c == nil {
 		return ""
 	}
 	set := spacecraft.LitStages(c.Stages)
-	if len(set) < 2 {
+	recov := len(c.Stages) > 0 && (c.Stages[0].RecoverMode != spacecraft.RecoverNone || c.Stages[0].HeldKg > 0)
+	if len(set) < 2 && !recov {
+		return ""
+	}
+	if !sim.StackMidBurn(c) && !(recov && c.Stages[0].HeldKg > 0) {
 		return ""
 	}
 	idx, label, th, liquid := set[0], "boosters", c.BoosterThrottleEff(), c.Stages[set[0]].FuelType != spacecraft.FuelTypeSolid
-	if c.EffectiveThrottleTarget() == spacecraft.ThrottleBoosters {
+	if len(set) < 2 {
+		label, th = "core", c.EffectiveThrottle()
+	} else if c.EffectiveThrottleTarget() == spacecraft.ThrottleBoosters {
 		idx, label, th, liquid = set[len(set)-1], "core", c.EffectiveThrottle(), true
 	}
 	if !liquid {
 		th = 1 // a solid is pinned at 100% and shows no percentage
 	}
+	cut := idx == 0 && recov // the stage whose reserve the solve tracks
 	text := " · " + label
 	if c.Stages[idx].FuelMass <= 0 {
+		if cut && c.Stages[idx].HeldKg > 0 {
+			return v.theme.Warning.Render(text + " " + sim.CutoffWord(c.Stages[idx]))
+		}
 		return v.theme.Warning.Render(text + " DRY")
 	}
 	if liquid {
 		pct := fmt.Sprintf("%.0f%%", th*100)
 		text += " " + pct + strings.Repeat(" ", max(0, 4-len(pct)))
 	}
-	if secs, ok := c.StageTimeToDry(idx, th); ok {
+	if cut && c.Stages[0].RecoverMode.IsShip() && !w.RecoveryLandingWorks(c) && (c.Landing == nil || !c.Landing.Engaged) {
+		// no landing works: the clock is the tank's, not a cutoff's (ADR 0071 decision 6); a stage already under the landing autopilot is past its climb, no DRY clock
+		if secs, ok := c.StageTimeToDry(idx, th); ok {
+			text += " DRY " + readout.Countdown(time.Duration(secs*float64(time.Second)))
+		}
+	} else if cut {
+		if secs, ok := w.RecoveryCutIn(c); ok {
+			text += " " + readout.Countdown(time.Duration(secs*float64(time.Second)))
+		}
+	} else if secs, ok := c.StageTimeToDry(idx, th); ok {
 		text += " " + readout.Countdown(time.Duration(secs*float64(time.Second)))
 	}
 	return v.theme.Warning.Render(strings.TrimRight(text, " "))
@@ -179,22 +209,32 @@ func (v *OrbitView) engineBoosterBadge(c *spacecraft.Spacecraft) string {
 // it there (nothing new to say when current equals max), a reversible
 // call, not a measured one.
 func (v *OrbitView) engineTWRCell(c *spacecraft.Spacecraft) string {
-	if c == nil || c.Thrust <= 0 || c.TotalMass() <= 0 {
-		return chipRowAt(readout.LabelTWR, "—", engineCols.value1)
+	row := chipRowAt(readout.LabelTWR, engineTWRValue(c), engineCols.value1)
+	if lit, total, ok := sim.LandingEngines(c); ok {
+		row = chipCellAt(row, "eng:", fmt.Sprintf("%d/%d", lit, total), engineCols.label2, engineCols.gap2)
+	}
+	return row
+}
+
+// engineTWRValue is the TWR figure's text, shared with the LANDING chip's
+// twr: row so the two cannot drift.
+func engineTWRValue(c *spacecraft.Spacecraft) string {
+	if c == nil || c.TotalMass() <= 0 {
+		return "—"
+	}
+	thrust, _ := c.ManualEngine()
+	if thrust <= 0 {
+		return "—"
 	}
 	g := c.Primary.GravitationalParameter() / (c.Primary.RadiusMeters() * c.Primary.RadiusMeters())
-	cur := c.Thrust * c.LitThrottle(c.EffectiveThrottle()) / (c.TotalMass() * g)
-	max := c.Thrust / (c.TotalMass() * g)
+	cur := thrust * c.LitThrottle(c.EffectiveThrottle()) / (c.TotalMass() * g)
+	max := thrust / (c.TotalMass() * g)
 	curLabel := fmt.Sprintf("%.2f", cur)
 	maxLabel := fmt.Sprintf("%.2f", max)
-	var value string
-	switch {
-	case curLabel == maxLabel:
-		value = curLabel
-	default:
-		value = fmt.Sprintf("%s (max %s)", curLabel, maxLabel)
+	if curLabel == maxLabel {
+		return curLabel
 	}
-	return chipRowAt(readout.LabelTWR, value, engineCols.value1)
+	return fmt.Sprintf("%s (max %s)", curLabel, maxLabel)
 }
 
 // engineNodeLine picks ENGINE's node row per its three-way precedence
@@ -216,14 +256,18 @@ func (v *OrbitView) engineNodeLine(w *sim.World, c *spacecraft.Spacecraft) strin
 		return chipRowAt("node:", v.engineRaiseLine(w, c), engineCols.value1)
 	case nodeBranchBraking:
 		stopDat := v.cachedDescentStop(w, c)
-		line := fmt.Sprintf("%s braking burn at %s  %s", hudNodeMarker,
-			readout.Distance(stopDat.burnAt.AltitudeM),
-			readout.Countdown(secondsToDuration(stopDat.burnAt.InSec)))
-		return chipRowAt("node:", line, engineCols.value1)
+		return chipRowAt("node:", brakeAtLine(stopDat.burnAt.AltitudeM, stopDat.burnAt.InSec), engineCols.value1)
 	case nodeBranchQueued:
 		return chipRowAt("node:", v.engineQueuedNodeLine(w, c), engineCols.value1)
 	}
 	return chipRowAt("node:", "—", engineCols.value1)
+}
+
+// brakeAtLine is the braking-start row; rsv names the throttle the cue leaves
+// in reserve (ADR 0067 decision 7), so it is never read as a full-power plan.
+func brakeAtLine(altM, inSec float64) string {
+	return fmt.Sprintf("%s brake at %s  %s  rsv %.0f%%", hudNodeMarker,
+		readout.Distance(altM), readout.Countdown(secondsToDuration(inSec)), sim.BrakeReserveFrac*100)
 }
 
 // nodeBranch names which of the node row's four states is showing.

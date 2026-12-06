@@ -22,6 +22,9 @@ type EngineMode int
 const (
 	EngineMain EngineMode = iota
 	EngineRCS
+	// EngineSuperDraco (ADR 0069 decision 6) is appended so the saved
+	// numbers of main and rcs stay put (no schema bump).
+	EngineSuperDraco
 )
 
 // String returns the HUD label for the engine mode.
@@ -31,6 +34,8 @@ func (e EngineMode) String() string {
 		return "main"
 	case EngineRCS:
 		return "rcs"
+	case EngineSuperDraco:
+		return "superdraco"
 	}
 	return "?"
 }
@@ -218,7 +223,44 @@ const (
 	// AllBurnModes (the player reaches it with the A key). Appended last so
 	// persisted mode ints keep their meaning.
 	BurnInertial
+
+	// BurnSite (ADR 0067 decision 5): the landing autopilot's hold, "Site+" in
+	// the SITE frame. The direction is SiteDir, written each tick by the
+	// autopilot (sim.tickLandingAutopilot); trims do not apply. A live hold
+	// only, not in AllBurnModes (a planted Site node has no meaning). Appended
+	// last so persisted mode ints keep their meaning.
+	BurnSite
+
+	// BurnSiteOut (P10): `Site-` in the SITE frame, the landing's back-out
+	// attitude. Holds local vertical up with no guidance (same vector as
+	// BurnRadialOut); trims apply like any plain hold. Live only, not in
+	// AllBurnModes. Appended last so persisted mode ints keep their meaning.
+	BurnSiteOut
+
+	// The six SITE-frame RCS translations (ADR 0067 decision 9). Pulse
+	// directions only, never holds: with RCS armed in SITE the letters
+	// q e w s a d fire along the track, up and across it, resolved from the
+	// vessel's own horizon and the landing view's track (aT). Appended last
+	// so persisted mode ints keep their meaning.
+	BurnSiteFwd
+	BurnSiteBack
+	BurnSiteUp
+	BurnSiteDown
+	BurnSiteLeft
+	BurnSiteRight
 )
+
+// IsSitePulse reports the six SITE-frame RCS translation modes.
+func (m BurnMode) IsSitePulse() bool { return m >= BurnSiteFwd && m <= BurnSiteRight }
+
+// SiteHold is the direction a BurnSite hold aims at: SiteDir once the
+// autopilot has written one, else the current nose.
+func (s *Spacecraft) SiteHold() orbital.Vec3 {
+	if s.SiteDir.Norm() != 0 {
+		return s.SiteDir.Unit()
+	}
+	return s.CurrentAttitudeDir.Unit()
+}
 
 // InertialHold is the direction a BurnInertial hold aims at: InertialDir
 // once set, else the current nose.
@@ -287,6 +329,22 @@ func (m BurnMode) String() string {
 		return "Port right"
 	case BurnInertial:
 		return "Inertial"
+	case BurnSite:
+		return "Site+"
+	case BurnSiteOut:
+		return "Site\u2212"
+	case BurnSiteFwd:
+		return "Site fwd"
+	case BurnSiteBack:
+		return "Site back"
+	case BurnSiteUp:
+		return "Site up"
+	case BurnSiteDown:
+		return "Site down"
+	case BurnSiteLeft:
+		return "Site left"
+	case BurnSiteRight:
+		return "Site right"
 	}
 	return "?"
 }
@@ -344,7 +402,7 @@ func DirectionUnit(mode BurnMode, r, v orbital.Vec3) orbital.Vec3 {
 		return normal
 	case BurnNormalMinus:
 		return normal.Scale(-1)
-	case BurnRadialOut:
+	case BurnRadialOut, BurnSiteOut:
 		return radialOut
 	case BurnRadialIn:
 		return radialOut.Scale(-1)
@@ -468,6 +526,8 @@ func DirectionUnitTargetAtt(mode BurnMode, rA, vA, rT, vT, aT orbital.Vec3) orbi
 	switch mode {
 	case BurnPortIn, BurnPortOut, BurnPortUp, BurnPortDown, BurnPortLeft, BurnPortRight:
 		return portDirection(mode, rT, vT, aT)
+	case BurnSiteFwd, BurnSiteBack, BurnSiteUp, BurnSiteDown, BurnSiteLeft, BurnSiteRight:
+		return siteDirection(mode, rA, aT)
 
 	case BurnTargetPrograde:
 		// KSP convention: target-prograde = direction of v_active
@@ -492,6 +552,33 @@ func DirectionUnitTargetAtt(mode BurnMode, rA, vA, rT, vT, aT orbital.Vec3) orbi
 		return orbital.Vec3{}
 	}
 	return d.Scale(1 / n)
+}
+
+// siteDirection resolves a SITE-frame RCS mode in the vessel's own horizon
+// (the one fwd vel / lat vel read): up is the vessel's radial, fwd the landing
+// view's track (aT, the zero vector when there is none) flattened onto that
+// horizon, left = up x fwd as the landing view draws it.
+func siteDirection(mode BurnMode, rA, aT orbital.Vec3) orbital.Vec3 {
+	up := rA.Unit()
+	fwd := aT.Sub(up.Scale(aT.Dot(up)))
+	if up.Norm() == 0 || fwd.Norm() < 1e-9 {
+		return orbital.Vec3{}
+	}
+	fwd = fwd.Unit()
+	left := up.Cross(fwd)
+	switch mode {
+	case BurnSiteFwd:
+		return fwd
+	case BurnSiteBack:
+		return fwd.Scale(-1)
+	case BurnSiteUp:
+		return up
+	case BurnSiteDown:
+		return up.Scale(-1)
+	case BurnSiteLeft:
+		return left
+	}
+	return left.Scale(-1)
 }
 
 // portDirection resolves a PORT-frame mode against the target's snapshot
@@ -669,21 +756,78 @@ func (s *Spacecraft) MassFlowRateAt(throttle float64) float64 {
 	return s.Thrust * throttle / (s.Isp * g0)
 }
 
-// BurnTimeForDV returns the engine-on duration required to deliver dv
-// at the craft's current mass + thrust + Isp, using the rocket-equation
-// form t = (m0/ṁ)·(1 − exp(−Δv/(Isp·g0))). Accounts for the mass loss
-// during the burn — at high Δv-fraction of the budget, a constant-mass
-// approximation underestimates the time by the integral of mass /
-// thrust, which matters for low-TWR vessels burning a large share of
+// BurnTimeForDV returns the engine-on duration required to deliver dv,
+// using the rocket-equation form t = (m0/ṁ)·(1 − exp(−Δv/(Isp·g0))). It
+// accounts for mass loss during the burn — at high Δv-fraction of the budget,
+// a constant-mass approximation underestimates the time by the integral of
+// mass / thrust, which matters for low-TWR vessels burning a large share of
 // their fuel.
 //
-// Returns 0 when no finite burn is possible: zero or non-positive Δv,
-// no thrust, no Isp, or Δv exceeding what the available fuel can
-// support (caller's exceeds-budget warning fires; the integrator caps
-// delivery at fuel exhaustion regardless of the duration the form
-// committed). v0.6.5+: replaces the prior UI-set duration field; the
-// planner now derives this so the player only specifies Δv.
+// When the lit stage can't deliver all of dv (RemainingDeltaV), the time is
+// summed stage by stage (#996): the lit set burns dry, the player decouples it
+// (a planted burn stalls on a dry tank and resumes on the next staging, it
+// never stages itself), and the next lit stage carries the rest at its own
+// thrust and Isp. Staging is taken as instant. Past the last stage's fuel the
+// remainder is extrapolated at that stage's engine, as it always was: this
+// never returns 0 for an over-budget Δv (a Duration-0 node degrades to an
+// impulsive burn, which would hand out free Δv; the exceeds-budget warning
+// and the integrator's fuel cap are what bound the delivery).
+//
+// Returns 0 when no finite burn is possible: zero or non-positive Δv, no
+// thrust, or no Isp. v0.6.5+: replaces the prior UI-set duration field; the
+// planner derives this so the player only specifies Δv.
 func (s *Spacecraft) BurnTimeForDV(dv float64) time.Duration {
+	if dv <= 0 || s.Isp <= 0 || s.Thrust <= 0 { // an engineless craft times nothing, as before
+		return 0
+	}
+	if len(s.Stages) < 2 || dv <= s.RemainingDeltaV() {
+		return s.burnTimeOneStage(dv)
+	}
+	c := *s
+	c.Stages = append([]Stage(nil), s.Stages...)
+	var total time.Duration
+	for {
+		set := LitStages(c.Stages)
+		top := set[len(set)-1]
+		capDV := c.RemainingDeltaV()
+		// shortcut: a marked pair whose members empty at different times is
+		// timed as one phase then the survivor, not re-split per drop; fine
+		// while pairs are boosters under one core.
+		if dv <= capDV || !hasEngineAbove(c.Stages, top) {
+			return total + c.burnTimeOneStage(dv)
+		}
+		total += c.burnTimeOneStage(capDV)
+		dv -= capDV
+		var burn float64
+		for _, b := range litPhaseBurn(c.Stages, set) {
+			burn += b
+		}
+		c.BurnFuel(burn)
+		if c.ActiveStageFuel() <= 0 || capDV <= 0 {
+			c.Stages = c.Stages[top+1:]
+		}
+		c.SyncFields()
+	}
+}
+
+func hasEngineAbove(stages []Stage, i int) bool {
+	for _, st := range stages[i+1:] {
+		if st.Thrust > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// BurnTimeLitStage is the time the lit set alone would need for dv, ignoring
+// that it may run dry first (the pre-#996 BurnTimeForDV). For sizing a lead
+// from an upper-bound Δv estimate, where timing a stage crossing the real burn
+// may never reach would stretch the wait for nothing.
+func (s *Spacecraft) BurnTimeLitStage(dv float64) time.Duration { return s.burnTimeOneStage(dv) }
+
+// burnTimeOneStage is the single-engine rocket-equation time for dv: the
+// current lit set's thrust and Isp on the whole stack's mass.
+func (s *Spacecraft) burnTimeOneStage(dv float64) time.Duration {
 	if dv <= 0 || s.Isp <= 0 || s.Thrust <= 0 {
 		return 0
 	}
@@ -762,6 +906,16 @@ func (s *Spacecraft) ThrustAccelFnAtWithTarget(mode BurnMode, mu, throttle float
 // target's attitude for the PORT-frame modes (captured once per closure
 // like the rest of the target snapshot).
 func (s *Spacecraft) ThrustAccelFnAtWithTargetAtt(mode BurnMode, mu, throttle float64, rT, vT, aT orbital.Vec3) func(r, v orbital.Vec3, t float64) orbital.Vec3 {
+	return s.thrustAccelFn(mode, mu, throttle, rT, vT, aT, true)
+}
+
+// ThrustAccelFnPlantedAtt is ThrustAccelFnAtWithTargetAtt for a planted
+// burn: the pitch / heading trims are not folded in (#1037).
+func (s *Spacecraft) ThrustAccelFnPlantedAtt(mode BurnMode, mu, throttle float64, rT, vT, aT orbital.Vec3) func(r, v orbital.Vec3, t float64) orbital.Vec3 {
+	return s.thrustAccelFn(mode, mu, throttle, rT, vT, aT, false)
+}
+
+func (s *Spacecraft) thrustAccelFn(mode BurnMode, mu, throttle float64, rT, vT, aT orbital.Vec3, trims bool) func(r, v orbital.Vec3, t float64) orbital.Vec3 {
 	mass := s.TotalMass()
 	if throttle < 0 {
 		throttle = 0
@@ -794,6 +948,8 @@ func (s *Spacecraft) ThrustAccelFnAtWithTargetAtt(mode BurnMode, mu, throttle fl
 	headingTrim := s.HeadingTrim
 	portPitch, portYaw := s.PortPitchTrim, s.PortYawTrim
 	nose := s.InertialHold() // BurnInertial's direction
+	siteNose := s.SiteHold() // BurnSite's direction
+	siteOwned := s.Landing.Owns() // the autopilot's nose takes no trims; under the q hold the arrows trim it (P33)
 	return func(r, v orbital.Vec3, _ float64) orbital.Vec3 {
 		gravity := physics.Accel(r, mu)
 		if thrust == 0 || mass == 0 {
@@ -803,6 +959,8 @@ func (s *Spacecraft) ThrustAccelFnAtWithTargetAtt(mode BurnMode, mu, throttle fl
 		switch mode {
 		case BurnInertial:
 			dir = nose
+		case BurnSite:
+			dir = siteNose
 		case BurnSurfacePrograde, BurnSurfaceRetrograde:
 			vSurf := v.Sub(omega.Cross(r))
 			n := vSurf.Norm()
@@ -819,8 +977,10 @@ func (s *Spacecraft) ThrustAccelFnAtWithTargetAtt(mode BurnMode, mu, throttle fl
 		default:
 			dir = DirectionUnit(mode, r, v)
 		}
-		if mode != BurnInertial {
-			dir = ApplyTrims(dir, r, spinAxis, pitchTrim, headingTrim)
+		if mode != BurnInertial && !(mode == BurnSite && siteOwned) {
+			if trims {
+				dir = ApplyTrims(dir, r, spinAxis, pitchTrim, headingTrim)
+			}
 			dir = PortLean(dir, rT, vT, aT, portPitch, portYaw) // ADR 0055: after the hold, like BurnDirection
 		}
 		if dir.Norm() == 0 {
@@ -873,4 +1033,80 @@ func cross(a, b orbital.Vec3) orbital.Vec3 {
 		Y: a.Z*b.X - a.X*b.Z,
 		Z: a.X*b.Y - a.Y*b.X,
 	}
+}
+
+// HasSuperDraco reports whether the lit stage carries a SuperDraco engine.
+func (s *Spacecraft) HasSuperDraco() bool {
+	if len(s.Stages) == 0 {
+		return false
+	}
+	return s.Stages[s.LitStage()].SuperThrust > 0 && s.Stages[s.LitStage()].SuperIsp > 0
+}
+
+// UsesSuperDraco: the manual engine and the landing brake fly on the
+// SuperDracos when the vessel has them and the pilot selected them or the
+// landing autopilot owns the engine (ADR 0069 decision 6). A planted burn
+// carries its engine from when it was planned: the Dracos for a hand node,
+// the SuperDracos for the deorbit burn N plants for its own autopilot
+// (decision 8: 1.6 kN cannot deorbit a Dragon before the burn itself reaches
+// the air), whatever the autopilot does afterwards.
+func (s *Spacecraft) UsesSuperDraco() bool {
+	if !s.HasSuperDraco() {
+		return false
+	}
+	if s.ActiveBurn != nil { // a planted burn flies the engine it was planned on, whoever owns the nose now
+		return s.ActiveBurn.Engine == EngineSuperDraco
+	}
+	return s.EngineMode == EngineSuperDraco || s.Landing.Owns()
+}
+
+// PlannedEngine is the engine a burn planted right now is sized for: the
+// SuperDracos inside OnLandingBrake (N's own plan), else the main engine.
+func (s *Spacecraft) PlannedEngine() EngineMode {
+	if s.swapped {
+		return EngineSuperDraco
+	}
+	return EngineMain
+}
+
+// OnSuperDraco runs f on the SuperDracos when UsesSuperDraco (see onEngine).
+func (s *Spacecraft) OnSuperDraco(f func()) { s.onEngine(s.UsesSuperDraco(), f) }
+
+// OnLandingBrake runs f on the SuperDracos whenever the vessel has them: the
+// landing brake is the autopilot's, whatever mode: says (ADR 0069 decision 6).
+func (s *Spacecraft) OnLandingBrake(f func()) { s.onEngine(s.HasSuperDraco(), f) }
+
+// onEngine runs f with the lit stage's engine swapped to the SuperDraco
+// figures when use, then swaps back. Same tank, same mass. Nests: an inner
+// call inside a swap leaves it to the outer one.
+// shortcut: a stage dropped inside f takes its swap with it, restore skips it.
+func (s *Spacecraft) onEngine(use bool, f func()) {
+	if !use || !s.HasSuperDraco() || s.swapped {
+		f()
+		return
+	}
+	i := s.LitStage()
+	st := &s.Stages[i]
+	mainT, mainI, superT := st.Thrust, st.Isp, st.SuperThrust
+	st.Thrust, st.Isp = st.SuperThrust, st.SuperIsp
+	s.SyncFields()
+	s.swapped = true
+	defer func() {
+		s.swapped = false
+		if i < len(s.Stages) && s.Stages[i].Thrust == superT && s.Stages[i].SuperThrust == superT {
+			s.Stages[i].Thrust, s.Stages[i].Isp = mainT, mainI
+			s.SyncFields()
+		}
+	}()
+	f()
+}
+
+// ManualEngine is the thrust and Isp the pilot's engine delivers: the
+// SuperDracos while selected, else the lit set (what TWR and stop: read).
+func (s *Spacecraft) ManualEngine() (thrust, isp float64) {
+	if s.UsesSuperDraco() {
+		st := s.Stages[s.LitStage()]
+		return st.SuperThrust, st.SuperIsp
+	}
+	return s.Thrust, s.Isp
 }

@@ -50,6 +50,16 @@ type CommGraph struct {
 	// bigger antenna — was the answer (or vice versa). Absent for
 	// connected probes.
 	Reasons map[uint64]CommDisconnectReason
+	// Net is the live network this tick: every ground station and every
+	// forwarder with an unoccluded chain to one, as world-frame points. The
+	// coverage overlay (ADR 0066 decision 12) tints surface dots that see one.
+	Net []CommNetNode
+}
+
+// CommNetNode is one member of the live network (see CommGraph.Net).
+type CommNetNode struct {
+	Pos    orbital.Vec3
+	RangeM float64
 }
 
 // CommDisconnectReason classifies why a probe has no connection this
@@ -111,6 +121,7 @@ type commNode struct {
 	// the home-telemetry blanket of its primary — see nearHomeRadiiFactor.
 	bodyID   string
 	nearHome bool
+	landed   bool // a vessel on the ground: its antenna stands physics.AntennaHeightM above pos for the sightline test (#880)
 }
 
 // connectivityResult is the full output of the connectivity solve: which
@@ -250,7 +261,14 @@ func commLinked(a, b commNode, occ []physics.OccluderBody) bool {
 	if a.pos.Sub(b.pos).Norm() > commLinkRangeM(a.rangeM, b.rangeM) {
 		return false
 	}
-	return !physics.SegmentOccludedByBody(a.pos, b.pos, occ)
+	pa, pb := a.pos, b.pos
+	if a.landed {
+		pa = physics.RaiseOffSurface(pa, occ)
+	}
+	if b.landed {
+		pb = physics.RaiseOffSurface(pb, occ)
+	}
+	return !physics.SegmentOccludedByBody(pa, pb, occ)
 }
 
 // nearHomeLink reports whether probe p, inside the near-home zone of its
@@ -360,6 +378,30 @@ func (w *World) RecomputeCommGraph() {
 			craftID:  c.ID,
 			bodyID:   c.Primary.ID,
 			nearHome: nearHome,
+			landed:   c.Landed,
+		})
+	}
+
+	// A partner's relay (ADR 0066 decision 13) forwards traffic for your
+	// vessels and is nothing else: not a probe (nobody's command gate is
+	// solved for another player's craft), not a station, craftID 0, so it is
+	// never a BFS source and never in ConnectedRelayCount.
+	for _, g := range w.Ghosts {
+		if !ghostIsRelay(g) {
+			continue
+		}
+		primary := sys.FindBody(g.PrimaryID)
+		if primary == nil {
+			continue
+		}
+		nodes = append(nodes, commNode{
+			pos:      g.Pos,
+			rangeM:   g.AntennaRangeM,
+			forwards: true,
+			bodyID:   g.PrimaryID,
+			landed:   g.Landed,
+			nearHome: stationBodies[g.PrimaryID] &&
+				g.RelPos.Norm() <= nearHomeRadiiFactor*primary.RadiusMeters(),
 		})
 	}
 
@@ -381,11 +423,24 @@ func (w *World) RecomputeCommGraph() {
 		}
 		paths[id] = pts
 	}
+	var net []CommNetNode
+	for i, n := range nodes {
+		if res.networked[i] {
+			net = append(net, CommNetNode{Pos: n.pos, RangeM: n.rangeM})
+		}
+	}
 	w.CommGraph = &CommGraph{
 		Connected: res.connected,
 		Paths:     paths,
 		Reasons:   classifyDisconnects(nodes, res),
+		Net:       net,
 	}
+}
+
+// ghostIsRelay: a partner's controllable craft with a relay antenna, the only
+// kind of ghost that is a CommNet node.
+func ghostIsRelay(g Ghost) bool {
+	return g.AntennaKind == spacecraft.AntennaRelay && g.Controllable && g.AntennaRangeM > 0
 }
 
 // nearestStationPos returns the world position of the closest ground station
@@ -438,9 +493,16 @@ func (w *World) groundStationWorldPos(st GroundStationPreset, body bodies.Celest
 // the band sampler (#221) sweeps station rotation phase through it while
 // the body's orbital position stays frozen at SimTime.
 func (w *World) groundStationWorldPosAt(st GroundStationPreset, body bodies.CelestialBody, t time.Time) orbital.Vec3 {
+	return stationPosFrom(w.BodyPosition(body), st, body, t)
+}
+
+// stationPosFrom places a station on a body whose centre is already known;
+// the site-coverage sampler passes the body's position at t so Earth's
+// motion and rotation are both at the sampled instant.
+func stationPosFrom(bodyPos orbital.Vec3, st GroundStationPreset, body bodies.CelestialBody, t time.Time) orbital.Vec3 {
 	r := body.RadiusMeters()
 	dir := render.BodyFixedToWorld(body, st.LatDeg, st.LonEastDeg, t)
-	return w.BodyPosition(body).Add(orbital.Vec3{X: r * dir.X, Y: r * dir.Y, Z: r * dir.Z})
+	return bodyPos.Add(orbital.Vec3{X: r * dir.X, Y: r * dir.Y, Z: r * dir.Z})
 }
 
 // CanCommandCraft reports whether the player may issue NEW commands to a

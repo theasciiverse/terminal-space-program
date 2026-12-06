@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jasonfen/terminal-space-program/internal/orbital"
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
 )
 
@@ -276,5 +277,177 @@ func TestAutoWarpScopedToActiveSystem(t *testing.T) {
 	w.Crafts[0].Nodes = nil
 	if w.EngageAutoWarp() {
 		t.Error("engaged on an off-system-only burn; should be a no-op")
+	}
+}
+
+// TestApsisWarpStopsThirtySecondsShort: the [»] beside Ap / Pe warps an
+// eccentric orbit to 30 s before that apsis, hands off at 1x, and a second
+// press before arrival cancels. A circular orbit (no apsis countdown in
+// NAVIGATION) has nothing to warp to.
+func TestApsisWarpStopsThirtySecondsShort(t *testing.T) {
+	w := mustWorld(t)
+	if w.ToggleApsisWarp(true) {
+		t.Fatal("engaged on the seed's circular orbit, which shows no Ap countdown")
+	}
+	for _, apo := range []bool{true, false} {
+		w := mustWorld(t)
+		c := w.ActiveCraft()
+		// Faster and climbing: eccentric, and away from both apsides.
+		c.State.V = c.State.V.Scale(1.05).Add(c.State.R.Unit().Scale(200))
+		w.Clock.WarpIdx = 2 // the hand-off must bring it back to 1x
+		if !w.ToggleApsisWarp(apo) || !w.ApsisWarpEngaged(apo) || w.ApsisWarpEngaged(!apo) {
+			t.Fatalf("apo=%v: engage failed or flagged the wrong apsis", apo)
+		}
+		if w.ToggleApsisWarp(apo) || w.AutoWarp != nil {
+			t.Fatalf("apo=%v: a second press did not cancel", apo)
+		}
+		w.ToggleApsisWarp(apo)
+		for i := 0; i < 2_000_000 && w.AutoWarp != nil; i++ {
+			w.Tick()
+		}
+		if w.AutoWarp != nil || w.Clock.WarpIdx != 0 {
+			t.Fatalf("apo=%v: still engaged=%v at WarpIdx %d", apo, w.AutoWarp != nil, w.Clock.WarpIdx)
+		}
+		st := orbital.Vec3State{R: c.State.R, V: c.State.V}
+		mu := c.Primary.GravitationalParameter()
+		left := orbital.TimeToPeriapsis(st, mu)
+		if apo {
+			left = orbital.TimeToApoapsis(st, mu)
+		}
+		if left > autoWarpLeadTime.Seconds() || left < autoWarpLeadTime.Seconds()-5 {
+			t.Errorf("apo=%v: stopped %.1f s before the apsis, want just under %v", apo, left, autoWarpLeadTime)
+		}
+	}
+}
+
+// TestCycleApsisWarpNearerThenOtherThenOff: alt+g warps to the nearer
+// apsis, a second press switches to the other, a third cancels.
+func TestCycleApsisWarpNearerThenOtherThenOff(t *testing.T) {
+	w := mustWorld(t)
+	if w.CycleApsisWarp() || w.AutoWarp != nil {
+		t.Fatal("engaged on the seed's circular orbit")
+	}
+	c := w.ActiveCraft()
+	c.State.V = c.State.V.Scale(1.05).Add(c.State.R.Unit().Scale(200))
+	ta, _ := w.apsisWarpTarget(true)
+	tp, _ := w.apsisWarpTarget(false)
+	apoFirst := !ta.After(tp)
+	if !w.CycleApsisWarp() || !w.ApsisWarpEngaged(apoFirst) {
+		t.Fatalf("first press: want the nearer apsis (apo=%v)", apoFirst)
+	}
+	if !w.CycleApsisWarp() || !w.ApsisWarpEngaged(!apoFirst) {
+		t.Fatalf("second press: want the other apsis (apo=%v)", !apoFirst)
+	}
+	if w.CycleApsisWarp() || w.AutoWarp != nil {
+		t.Fatal("third press did not cancel")
+	}
+}
+
+// TestApsisWarpSkipsAnApsisPastTheGround (2026-11-03): descending into the
+// Moon on a 2.8 x -1,737 km path, neither apsis comes before the ground,
+// so neither is a warp target (alt+g chased that periapsis into the
+// surface). Climbing on the same kind of path, apoapsis comes first and
+// still is.
+func TestApsisWarpSkipsAnApsisPastTheGround(t *testing.T) {
+	for _, c := range []struct {
+		climb   float64
+		apo, pe bool
+	}{{-80, false, false}, {80, true, false}} {
+		w, cr := ascendTestCraft(t, "moon", 800, c.climb)
+		cr.State.V = cr.State.V.Add(orbital.Vec3{Y: 25})
+		if got := w.ApsisWarpEligible(true); got != c.apo {
+			t.Errorf("climb %+.0f m/s: Ap eligible = %v, want %v", c.climb, got, c.apo)
+		}
+		if got := w.ApsisWarpEligible(false); got != c.pe {
+			t.Errorf("climb %+.0f m/s: Pe eligible = %v, want %v", c.climb, got, c.pe)
+		}
+	}
+}
+
+// Fix I: with no node, G on a descent warps to the brake cue less the lead
+// and hands off at 1x with the cue about 30 s ahead.
+func TestAutoWarpToBrakeCue(t *testing.T) {
+	w, c := afterDeorbitBurn(t)
+	in, ground, late := w.landingCueIn(c)
+	if !ground || late || in < 2*autoWarpLeadTime {
+		t.Fatalf("setup: cue in %v ground=%v late=%v, want a cue well ahead", in, ground, late)
+	}
+	if !w.AutoWarpEligible() || !w.EngageAutoWarp() || !w.AutoWarp.BrakeCue {
+		t.Fatal("G with no node on a descent did not engage on the brake cue")
+	}
+	if got, want := w.AutoWarp.T.Sub(w.Clock.SimTime), in-autoWarpLeadTime; got < want-time.Second || got > want+time.Second {
+		t.Errorf("target %v ahead, want cue - lead = %v", got, want)
+	}
+	for i := 0; i < 2_000_000 && w.AutoWarp != nil; i++ {
+		w.Tick()
+	}
+	if w.AutoWarp != nil || w.Clock.WarpIdx != 0 {
+		t.Fatalf("still engaged=%v at WarpIdx %d", w.AutoWarp != nil, w.Clock.WarpIdx)
+	}
+	if left, _, late := w.landingCueIn(c); late || left < autoWarpLeadTime-5*time.Second || left > autoWarpLeadTime+2*time.Second {
+		t.Errorf("released with the cue %v ahead (late=%v), want about %v", left, late, autoWarpLeadTime)
+	}
+}
+
+// A planted node wins over the cue; no cue (circular orbit) refuses as before.
+func TestAutoWarpBrakeCueYieldsToNodeAndNeedsACue(t *testing.T) {
+	w, c := afterDeorbitBurn(t)
+	plantOn(t, w, 0, 24*time.Hour)
+	if !w.EngageAutoWarp() || w.AutoWarp.BrakeCue || w.AutoWarp.NodeID == 0 {
+		t.Errorf("with a node planted G did not chase it: %+v", w.AutoWarp)
+	}
+	w2 := mustWorld(t)
+	if w2.AutoWarpEligible() || w2.EngageAutoWarp() {
+		t.Error("G engaged on a circular orbit with no node")
+	}
+	_ = c
+}
+
+// Under N the autopilot's own cap and G's approach ramp both apply: the
+// effective rate is the lower of the two, G never lifts the autopilot cap.
+func TestAutoWarpBrakeCueUnderAutopilotCap(t *testing.T) {
+	w, c := afterDeorbitBurn(t)
+	if err := w.EngageLandingAutopilot(); err != nil {
+		t.Fatal(err)
+	}
+	if !w.EngageAutoWarp() {
+		t.Fatal("G refused under N on a coast to the cue")
+	}
+	w.Clock.WarpIdx = len(WarpFactors) - 1
+	lim, capped := w.landingAutopilotWarpLimit()
+	for i := 0; i < 50; i++ {
+		w.Tick()
+		if got := w.clampedWarp(); capped && got > lim+1e-9 {
+			t.Fatalf("tick %d: warp %v above the autopilot cap %v", i, got, lim)
+		}
+	}
+	_ = c
+}
+
+// Boundary: a cue exactly autoWarpLeadTime ahead leaves nothing to warp (refuse);
+// one nanosecond more engages. Cue pinned through landingCueIn's cache.
+func TestAutoWarpBrakeCueLeadBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		extra time.Duration
+		want  bool
+	}{{0, false}, {time.Nanosecond, true}} {
+		w, c := afterDeorbitBurn(t)
+		w.landingCueIn(c) // fill the cache, then pin it
+		rt := w.apRuntimeFor(c)
+		rt.ground, rt.late = true, false
+		rt.cueAt = w.Clock.SimTime.Add(autoWarpLeadTime + tc.extra)
+		rt.nextCheck = w.Clock.SimTime.Add(time.Hour)
+		if got := w.EngageAutoWarp(); got != tc.want {
+			t.Errorf("cue lead+%v: engaged=%v, want %v", tc.extra, got, tc.want)
+		}
+	}
+}
+
+// A planted node on the active vessel keeps the cue path out, even one inside the lead.
+func TestAutoWarpBrakeCueRefusedWithNodeInLead(t *testing.T) {
+	w, _ := afterDeorbitBurn(t)
+	plantOn(t, w, 0, autoWarpLeadTime/2)
+	if w.EngageAutoWarp() {
+		t.Errorf("G engaged with a node inside the lead: %+v", w.AutoWarp)
 	}
 }

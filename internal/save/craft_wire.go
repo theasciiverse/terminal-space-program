@@ -2,6 +2,7 @@ package save
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jasonfen/terminal-space-program/internal/bodies"
@@ -145,6 +146,7 @@ func CraftToWire(c *spacecraft.Spacecraft) Craft {
 			PrimaryID:            n.PrimaryID,
 			Event:                int(n.Event),
 			Throttle:             n.Throttle,
+			Engine:               int(n.Engine),
 			TargetCraftID:        n.TargetCraftID,
 			PlaneChangeRad:       n.PlaneChangeRad,
 			BurnDirUnit:          vec3From(n.BurnDirUnit),
@@ -165,6 +167,7 @@ func CraftToWire(c *spacecraft.Spacecraft) Craft {
 			EndTimeNano:      ab.EndTime.UnixNano(),
 			PrimaryID:        ab.PrimaryID,
 			Throttle:         ab.Throttle,
+			Engine:           int(ab.Engine),
 			TargetCraftID:    ab.TargetCraftID,
 			PlaneChangeRad:   ab.PlaneChangeRad,
 			BurnDirUnit:      vec3From(ab.BurnDirUnit),
@@ -197,10 +200,17 @@ func CraftToWire(c *spacecraft.Spacecraft) Craft {
 			BodyIdx:    c.Target.BodyIdx,
 			CraftID:    c.Target.CraftID,
 			GhostOwner: c.Target.GhostOwner,
+			SiteID:     c.Target.SiteID,
+			LZ:         c.Target.LZ,
 		}
+	}
+	if k := c.LZClaim; k.N > 0 { // schema v24 (ADR 0068)
+		wc.LZClaim = &LZClaimWire{Owner: k.Owner, SiteID: k.SiteID, N: k.N}
 	}
 	// ADR 0059 (schema v17): batch tag and raise order.
 	wc.BatchID, wc.BatchLead, wc.Raise = c.BatchID, c.BatchLead, raiseToWire(c.Raise)
+	wc.Landing = landingToWire(c.Landing) // schema v22 (ADR 0067)
+	wc.NavMode = c.NavFrame               // schema v23 (ADR 0067 P22)
 	wc.BatchClampExemptUntilNano = timeToNano(c.BatchClampExemptUntil)
 	wc.LiftoffSimTimeNano = timeToNano(c.LiftoffSimTime) // schema v18
 	return wc
@@ -367,6 +377,8 @@ func CraftFromWire(wc Craft, systems []bodies.System) (*spacecraft.Spacecraft, e
 	// (no per-stage CommandSource) so old saves stay controllable; the Role
 	// resolved above decides crewed vs probe. No-op for post-comms saves
 	// whose stages already carry the attribute.
+	restoreCatalogAntennas(c)
+	restoreCatalogRCS(c)
 	spacecraft.EnsureCommandSource(c)
 	c.SyncFields()
 	c.NewestSeam = wc.NewestSeam
@@ -412,6 +424,7 @@ func CraftFromWire(wc Craft, systems []bodies.System) (*spacecraft.Spacecraft, e
 			PrimaryID:            n.PrimaryID,
 			Event:                sim.TriggerEvent(n.Event),
 			Throttle:             n.Throttle,
+			Engine:               spacecraft.EngineMode(n.Engine),
 			TargetCraftID:        n.TargetCraftID,
 			PlaneChangeRad:       n.PlaneChangeRad,
 			BurnDirUnit:          vec3To(n.BurnDirUnit),
@@ -429,6 +442,7 @@ func CraftFromWire(wc Craft, systems []bodies.System) (*spacecraft.Spacecraft, e
 			EndTime:          time.Unix(0, wc.ActiveBurn.EndTimeNano).UTC(),
 			PrimaryID:        wc.ActiveBurn.PrimaryID,
 			Throttle:         wc.ActiveBurn.Throttle,
+			Engine:           spacecraft.EngineMode(wc.ActiveBurn.Engine),
 			TargetCraftID:    wc.ActiveBurn.TargetCraftID,
 			PlaneChangeRad:   wc.ActiveBurn.PlaneChangeRad,
 			BurnDirUnit:      vec3To(wc.ActiveBurn.BurnDirUnit),
@@ -481,9 +495,29 @@ func CraftFromWire(wc Craft, systems []bodies.System) (*spacecraft.Spacecraft, e
 			BodyIdx:    wc.Target.BodyIdx,
 			CraftID:    wc.Target.CraftID,
 			GhostOwner: wc.Target.GhostOwner,
+			SiteID:     wc.Target.SiteID,
+			LZ:         wc.Target.LZ,
 		}
 	}
+	if k := wc.LZClaim; k != nil {
+		c.LZClaim = spacecraft.LZClaim{Owner: k.Owner, SiteID: k.SiteID, N: k.N}
+	}
 	c.BatchID, c.BatchLead, c.Raise = wc.BatchID, wc.BatchLead, raiseFromWire(wc.Raise)
+	c.Landing = landingFromWire(wc.Landing)
+	// R9: a burn's engine is not on the wire (no schema bump). N's own nodes
+	// (AdvisoryKey "deorbit"/"entry") were planned on the SuperDracos, and a
+	// burn running under an engaged autopilot is N's.
+	if c.HasSuperDraco() {
+		for i := range c.Nodes {
+			if k := c.Nodes[i].AdvisoryKey; c.Nodes[i].Engine == spacecraft.EngineMain && (k == sim.AdvisoryKeyDeorbit || k == sim.AdvisoryKeyEntry || k == sim.AdvisoryKeyCorrection) {
+				c.Nodes[i].Engine = spacecraft.EngineSuperDraco
+			}
+		}
+		if c.ActiveBurn != nil && c.ActiveBurn.Engine == spacecraft.EngineMain && c.Landing.Owns() {
+			c.ActiveBurn.Engine = spacecraft.EngineSuperDraco
+		}
+	}
+	c.NavFrame = wc.NavMode
 	c.BatchClampExemptUntil = timeFromNano(wc.BatchClampExemptUntilNano)
 	c.LiftoffSimTime = timeFromNano(wc.LiftoffSimTimeNano) // schema v18
 	return c, nil
@@ -514,6 +548,24 @@ func timeFromNano(n int64) time.Time {
 	return time.Unix(0, n).UTC()
 }
 
+func landingToWire(a *spacecraft.LandingAutopilot) *LandingWire {
+	if a == nil {
+		return nil
+	}
+	return &LandingWire{Engaged: a.Engaged, Nose: a.Nose, Phase: int(a.Phase), ROD: a.ROD, RODRateMps: a.RODRateMps,
+		ThrottleHeld: a.ThrottleHeld, AimAlongM: a.AimAlongM, AimAcrossM: a.AimAcrossM,
+		NavAlongM: a.NavAlongM, NavAcrossM: a.NavAcrossM, NavSeeded: a.NavSeeded, NavFixed: a.NavFixed}
+}
+
+func landingFromWire(w *LandingWire) *spacecraft.LandingAutopilot {
+	if w == nil {
+		return nil
+	}
+	return &spacecraft.LandingAutopilot{Engaged: w.Engaged, Nose: w.Nose, Phase: spacecraft.LandingPhase(w.Phase), ROD: w.ROD,
+		RODRateMps: w.RODRateMps, ThrottleHeld: w.ThrottleHeld, AimAlongM: w.AimAlongM, AimAcrossM: w.AimAcrossM,
+		NavAlongM: w.NavAlongM, NavAcrossM: w.NavAcrossM, NavSeeded: w.NavSeeded, NavFixed: w.NavFixed}
+}
+
 func raiseToWire(r *spacecraft.RaiseOrder) *RaiseWire {
 	if r == nil {
 		return nil
@@ -542,4 +594,42 @@ func modeFromWire(i *int) *spacecraft.BurnMode {
 	}
 	m := spacecraft.BurnMode(*i)
 	return &m
+}
+
+// restoreCatalogAntennas (ADR 0067 P31) derives, on load, the antenna a saved
+// stage never stored from its catalog loadout, so vessels saved before the
+// Apollo parts gained their Unified S-band antenna keep what they really had.
+// A saved stack can be a decoupled slice of its loadout (the LM is stages 1-2
+// of Apollo-TLI), so the stages are matched as a contiguous run of names; any
+// mismatch (a custom or edited stack) leaves the craft untouched. A stage that
+// already carries an antenna, and debris, are never changed. No schema bump.
+func restoreCatalogAntennas(c *spacecraft.Spacecraft) {
+	cat := spacecraft.CatalogRun(c)
+	for i := range cat {
+		if c.Stages[i].AntennaKind == spacecraft.AntennaNone && cat[i].AntennaKind != spacecraft.AntennaNone {
+			c.Stages[i].AntennaKind = cat[i].AntennaKind
+			c.Stages[i].AntennaRangeM = cat[i].AntennaRangeM
+		}
+	}
+}
+
+// restoreCatalogRCS (ADR 0067 decision 9) moves a saved LM-derived stage from
+// the dry-mass RCS scaling it was built with before v0.67.0 (242 kg across the
+// pair) to its catalog part's own figures (890 N, 287 kg across the pair). Only
+// a stage whose stored tank is exactly the old scaling of its own dry mass and
+// whose dry mass still equals the catalog's is touched; the propellant already
+// spent stays spent (the fill fraction carries over). Edited stacks, stages
+// already on the catalog figures and debris are left alone. No schema bump.
+func restoreCatalogRCS(c *spacecraft.Spacecraft) {
+	cat := spacecraft.CatalogRun(c)
+	for i := range cat {
+		st := &c.Stages[i]
+		_, oldCap, oldThrust, _ := spacecraft.DefaultRCSLoadout(st.DryMass)
+		if st.DryMass != cat[i].DryMass || st.MonopropCap <= 0 || cat[i].MonopropCap == st.MonopropCap ||
+			math.Abs(st.MonopropCap-oldCap) > 0.01 || math.Abs(st.RCSThrust-oldThrust) > 0.01 {
+			continue
+		}
+		st.MonopropMass *= cat[i].MonopropCap / st.MonopropCap
+		st.MonopropCap, st.RCSThrust = cat[i].MonopropCap, cat[i].RCSThrust
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1010,5 +1011,59 @@ func TestEnrollAcceptsOwnPreboundHandle(t *testing.T) {
 	}
 	if _, err := s.Enroll(inv.Code, "SHA256:dave", "dave"); err != nil {
 		t.Fatalf("Enroll with own pre-bound handle refused: %v", err)
+	}
+}
+
+// ADR 0066 decision 14: a byte-equal report is not rewritten (the equal
+// case), different bytes replace the file, and the file is named by sha256.
+func TestWriteReportSkipsByteEqual(t *testing.T) {
+	s := openStore(t)
+	if wrote, err := s.WriteReport("SHA256:a", []byte("one")); err != nil || !wrote {
+		t.Fatalf("first write: wrote=%v err=%v", wrote, err)
+	}
+	if wrote, _ := s.WriteReport("SHA256:a", []byte("one")); wrote {
+		t.Error("byte-equal report was rewritten")
+	}
+	if wrote, _ := s.WriteReport("SHA256:a", []byte("two")); !wrote {
+		t.Error("changed report was not written")
+	}
+	if got := s.ReadReports(); len(got) != 1 || string(got[0]) != "two" {
+		t.Errorf("ReadReports = %q, want [two]", got)
+	}
+}
+
+// ADR 0072 decision 6: a player's look survives a reopen (host restart), a
+// row written before the field existed reads as "" (dots), and an unknown
+// fingerprint is refused. An older build's struct drops the unknown key.
+func TestPlayerLookRoundTripAndLegacyRow(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv, _ := s.MintInvite("eve")
+	if _, err := s.Enroll(inv.Code, "SHA256:eve", "eve"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s.FindPlayer("SHA256:eve"); p.Look != "" {
+		t.Fatalf("fresh row look = %q, want empty (dots)", p.Look)
+	}
+	if err := s.SetLook("SHA256:nobody", "solid-fine"); !errors.Is(err, ErrNotEnrolled) {
+		t.Errorf("SetLook unknown fp = %v, want ErrNotEnrolled", err)
+	}
+	if err := s.SetLook("SHA256:eve", "solid-fine"); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s2.FindPlayer("SHA256:eve"); p.Look != "solid-fine" {
+		t.Errorf("look after reopen = %q, want solid-fine", p.Look)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, "session.json"))
+	var old struct{ Roster []struct{ Handle string } }
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Errorf("a reader without the field choked: %v", err)
 	}
 }

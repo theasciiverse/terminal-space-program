@@ -48,34 +48,51 @@ const (
 	// up isn't going to land softly; flag as crash.
 	CrashNoseTol = 0.7
 
-	// ChuteDeployQMin is the dynamic-pressure floor (Pa) at which an
-	// ARMED parachute auto-deploys (v0.12 Slice 3, ADR 0008). The deploy
-	// gate is expressed in q = 0.5·ρ·|v_rel|², which is body-agnostic —
-	// no body-specific deploy-altitude constant. 1000 Pa is the starting
-	// value: low enough that a capsule re-entering through thickening air
-	// reaches it well before the surface (giving the canopy time to bleed
-	// off velocity), high enough that a chute armed in near-vacuum at the
-	// atmosphere's edge doesn't pop the instant q lifts off zero.
-	// Retunable from playtest like V_CRIT / NOSE_TOL.
-	ChuteDeployQMin = 1000.0
+	// ChuteOpenAltM is the height above the ground an ARMED parachute
+	// opens at (ADR 0069 decision 5, Dragon's 6,000 ft mains), on every body
+	// with air. At exactly this height it opens (<=); armed below it, it
+	// opens at once. Retunable from playtest.
+	ChuteOpenAltM = 1800.0
 )
 
-// maybeDeployParachute auto-deploys an armed parachute the first tick
-// its dynamic pressure reaches ChuteDeployQMin. Returns true if it
-// transitioned this call. No-op for a stowed chute (the player must arm
-// it first via the Stage action) or an already-deployed one (DEPLOYED
-// is terminal). Called once per tick from integrateOneCraft before the
-// effective-BC read, so the deployed BC bump engages for the whole tick
-// the deploy fires on (ADR 0008 §2).
+// maybeDeployParachute opens an armed parachute passing ChuteOpenAltM above
+// the ground (at it, or already below it when armed). Returns true if it
+// transitioned this call. No-op for a stowed, open or cut chute, and on a
+// body with no air (a canopy there is only a free soft-landing route). Called
+// once per sub-step from integrateOneCraft before the effective-BC read, so
+// the deployed BC engages for the sub-step the deploy fires on.
 func maybeDeployParachute(c *spacecraft.Spacecraft) bool {
-	if c.ChuteState != spacecraft.ChuteArmed {
+	if c.ChuteState != spacecraft.ChuteArmed || c.Primary.Atmosphere == nil {
 		return false
 	}
-	if physics.DynamicPressure(c.State.R, c.State.V, c.Primary) >= ChuteDeployQMin {
+	if c.State.R.Norm()-c.Primary.RadiusMeters() <= ChuteOpenAltM {
 		c.ChuteState = spacecraft.ChuteDeployed
 		return true
 	}
 	return false
+}
+
+// chuteOpeningWithin finds where one step of h from pre crosses ChuteOpenAltM
+// going down: the offset tau and the state there, just above the opening. ok
+// is false when pre is already at or under it, or the step ends above it.
+// The canopy opens at that instant, not at the start of the step that ends
+// below it, so the open does not depend on the step size: at 0.5 s a 950 m/s
+// entry opened up to 475 m late (and 48 m at 0.05 s), which moved the
+// touchdown by hundreds of metres with the warp (ADR 0069 slice 9).
+func chuteOpeningWithin(pre physics.StateVector, h, radius float64, step func(physics.StateVector, float64) physics.StateVector) (tau float64, mid physics.StateVector, ok bool) {
+	if pre.R.Norm()-radius <= ChuteOpenAltM || step(pre, h).R.Norm()-radius > ChuteOpenAltM {
+		return 0, pre, false
+	}
+	lo, hi := 0.0, h
+	for i := 0; i < 40; i++ {
+		m := (lo + hi) / 2
+		if step(pre, m).R.Norm()-radius > ChuteOpenAltM {
+			lo = m
+		} else {
+			hi = m
+		}
+	}
+	return lo, step(pre, lo), true
 }
 
 // surfaceArrivalOutcome encodes what the predicate decided. Local
@@ -97,6 +114,41 @@ const (
 // classifySurfaceArrival runs the surface-arrival predicate at the
 // ClampToSurface site (v0.11.4; chute route added v0.12 Slice 3 / ADR
 // 0008). preClampV is the velocity vector before the clamp zeroed it;
+// ContactZoneAltM is the altitude under which the chips remind the pilot of the
+// contact limits ("(need < 10)").
+const ContactZoneAltM = 100.0
+
+// contactSpeedMps is the speed the crash rule compares with CrashVCritMps: the
+// speed over the spinning ground (v - omega x r), on both routes. It is what the
+// descent readouts and the recorded impact show; the inertial speed carried the
+// surface's spin into the test (4.6 m/s at the Moon's equator, ~465 m/s at
+// Earth's), so a Moon landing at 8 m/s over the ground crashed (playtest
+// 2026-11-08).
+func contactSpeedMps(c *spacecraft.Spacecraft, r, v orbital.Vec3) float64 {
+	return physics.AirRelativeVelocity(r, v, c.Primary).Norm()
+}
+
+// ContactSpeedCrashes reports whether the vessel, inside ContactZoneAltM,
+// would crash on contact by speed: the same speed and comparison as
+// classifySurfaceArrival, so the chip can never disagree with the crash.
+func ContactSpeedCrashes(c *spacecraft.Spacecraft) bool {
+	return c.State.R.Norm()-c.Primary.RadiusMeters() <= ContactZoneAltM &&
+		contactSpeedMps(c, c.State.R, c.State.V) >= CrashVCritMps
+}
+
+// NoseOutsideContactTol reports whether, inside ContactZoneAltM, the nose is
+// past the engine route's CrashNoseTol (the same dot and comparison as
+// classifySurfaceArrival). A deployed chute waives the nose.
+func NoseOutsideContactTol(c *spacecraft.Spacecraft) bool {
+	rMag := c.State.R.Norm()
+	nose := c.CurrentAttitudeDir
+	if rMag == 0 || nose.Norm() == 0 || c.ChuteState == spacecraft.ChuteDeployed ||
+		rMag-c.Primary.RadiusMeters() > ContactZoneAltM {
+		return false
+	}
+	return nose.Scale(1/nose.Norm()).Dot(c.State.R.Scale(1/rMag)) < CrashNoseTol
+}
+
 // preClampR is the position at which contact was detected. Returns:
 //
 //   - outcomeLanded with the sub-craft (lat, lon) when the vessel
@@ -130,7 +182,7 @@ func classifySurfaceArrival(
 	// differ on the capability gate, the nose-alignment requirement, AND
 	// the reference frame of the velocity ceiling:
 	//
-	//   engine route:  CanSoftLand   && |V_inertial| < V_CRIT && cosNose > NOSE_TOL
+	//   engine route:  CanSoftLand   && |v_rel| < V_CRIT && cosNose > NOSE_TOL
 	//   chute route:   ChuteDeployed && |v_rel| < V_CRIT                  (nose waived)
 	//
 	// The chute route measures *air-relative* speed v_rel = V − ω×r, not
@@ -141,9 +193,10 @@ func classifySurfaceArrival(
 	// inertial frame. Testing inertial |V| would crash every Earth
 	// splashdown despite an ideal canopy descent; v_rel is what the chute
 	// actually controls (ADR 0008 — amended after Slice 3 verification).
-	// The engine route keeps inertial |V| (its tests + shipped behaviour
-	// pin that, and a powered lander on the slow-rotating Moon sees a
-	// negligible ω×r anyway).
+	// The engine route measures v_rel too (2026-11-08): it used to keep
+	// inertial |V| on the theory that the Moon's ω×r is negligible, but
+	// 4.6 m/s at the equator is half the 10 m/s margin, and on Earth the
+	// spin alone (~465 m/s) crashed every powered landing.
 	//
 	// The chute route also waives NOSE_TOL: under a canopy the chute is
 	// the stabiliser, the player isn't flying attitude, and demanding a
@@ -153,13 +206,12 @@ func classifySurfaceArrival(
 	switch {
 	case c.ChuteState == spacecraft.ChuteDeployed:
 		// chute route — air-relative velocity ceiling; nose waived.
-		vRel := physics.AirRelativeVelocity(preClampR, preClampV, c.Primary)
-		if vRel.Norm() >= CrashVCritMps {
+		if contactSpeedMps(c, preClampR, preClampV) >= CrashVCritMps {
 			return outcomeCrashed, lat, lon
 		}
 	case c.CanSoftLand:
-		// engine route — inertial velocity ceiling + nose alignment.
-		if preClampV.Norm() >= CrashVCritMps {
+		// engine route — ground-relative velocity ceiling + nose alignment.
+		if contactSpeedMps(c, preClampR, preClampV) >= CrashVCritMps {
 			return outcomeCrashed, lat, lon
 		}
 		nose := c.CurrentAttitudeDir
@@ -186,13 +238,27 @@ func classifySurfaceArrival(
 // from integrateOneCraft once the sub-step loop detects a hit.
 // Caller is responsible for stopping the sub-step loop after
 // invocation (the clamped state is already on c.State).
-func applySurfaceArrival(c *spacecraft.Spacecraft, clamped physics.StateVector, outcome surfaceArrivalOutcome, lat, lon float64) {
+func (w *World) applySurfaceArrival(c *spacecraft.Spacecraft, clamped physics.StateVector, outcome surfaceArrivalOutcome, lat, lon float64) {
 	c.State = clamped
+	if c.Landing == nil || !c.Landing.Engaged {
+		c.LZClaim = spacecraft.LZClaim{} // landed or crashed: the claim is spent (ADR 0068 decision 5)
+	} // an engaged autopilot spends it in landingEnded, after its flash reads it
 	switch outcome {
 	case outcomeLanded:
+		lat, lon = w.setDownBeside(c, lat, lon) // ADR 0068 decision 10
 		c.Landed = true
 		c.LandedLatDeg = lat
 		c.LandedLonDeg = lon
+		// ADR 0068 decision 7: a touchdown inside an LZ plants no flag
+		if s, n, d, in := w.lzAt(c, lat, lon); in {
+			if ap := c.Landing; !ap.Owns() { // the autopilot's own flash says it
+				w.PendingLandingEvents = append(w.PendingLandingEvents,
+					LandingEvent{CraftName: c.Name, SiteName: s.lzLabel(n), DistanceM: d, Background: w.ActiveCraft() != c})
+			}
+		} else {
+			w.plantSite(c, SiteFlag, "site", lat, lon) // ADR 0066 decision 3
+			w.flashUnwatched(c)
+		}
 		// Soft-landed vessels do NOT route to ViewLaunch (OnPad is
 		// cleared on liftoff and stays cleared after touchdown).
 		// Reset CurrentAttitudeDir to local-up so the next tick's
@@ -201,7 +267,37 @@ func applySurfaceArrival(c *spacecraft.Spacecraft, clamped physics.StateVector, 
 		if rMag := c.State.R.Norm(); rMag > 0 {
 			c.CurrentAttitudeDir = c.State.R.Scale(1 / rMag)
 		}
+		// Landed, a vessel holds surface radial on the SURF navball (Jason
+		// 2026-11-11), so the next liftoff goes straight up; the active vessel's
+		// frame lives on the World, a background vessel's on itself.
+		c.AttitudeMode, c.PitchTrim = spacecraft.BurnRadialOut, 0
+		if c == w.ActiveCraft() {
+			w.NavMode = NavSurface
+		} else {
+			c.NavFrame = int(NavSurface)
+		}
 	case outcomeCrashed:
 		c.Crashed = true
+		// ADR 0066 decision 8: remember the crater; the wreck is pinned to it
+		// and a wreck site outlives the vessel.
+		c.LandedLatDeg = lat
+		c.LandedLonDeg = lon
+		w.plantSite(c, SiteWreck, "wreck", lat, lon)
+		w.flashUnwatched(c)
+	}
+}
+
+// flashUnwatched is ADR 0069 decision 16: a vessel that lands outside an LZ or
+// crashes while the pilot is on another one (a booster nobody flew by N) raises
+// the Event Flash an autopilot landing raises, with the true distance from the
+// site it was aimed at. An engaged autopilot flashes in landingEnded; the
+// active vessel was watched.
+func (w *World) flashUnwatched(c *spacecraft.Spacecraft) {
+	if c == w.ActiveCraft() || (c.Landing != nil && c.Landing.Engaged) {
+		return
+	}
+	if lat, lon, name, ok := w.apTarget(c); ok {
+		w.PendingLandingEvents = append(w.PendingLandingEvents, LandingEvent{CraftName: c.Name, SiteName: name, Crashed: c.Crashed,
+			DistanceM: HaversineM(c.LandedLatDeg, c.LandedLonDeg, lat, lon, c.Primary.RadiusMeters()), Background: true})
 	}
 }

@@ -8,6 +8,9 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/jasonfen/terminal-space-program/internal/bodies"
+	"github.com/jasonfen/terminal-space-program/internal/orbital"
+	"github.com/jasonfen/terminal-space-program/internal/render"
+	"github.com/jasonfen/terminal-space-program/internal/settings"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
 	"github.com/jasonfen/terminal-space-program/internal/tui/widgets"
 )
@@ -257,8 +260,8 @@ func TestTitleBarShowsClockAndWarp(t *testing.T) {
 	v.Resize(200, 40)
 	out := v.Render(w, 0, 200, 40)
 	titleRow := strings.Split(out, "\n")[0]
-	if !strings.Contains(titleRow, "T+") {
-		t.Errorf("expected T+date on title row; got %q", titleRow)
+	if !strings.Contains(titleRow, w.Clock.SimTime.Format("2006-01-02")) {
+		t.Errorf("expected the sim date on title row; got %q", titleRow)
 	}
 	if !strings.Contains(titleRow, "warp ") {
 		t.Errorf("expected `warp Nx` on title row; got %q", titleRow)
@@ -287,6 +290,7 @@ func TestFocusLabelOverlaidOnCanvas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewWorld: %v", err)
 	}
+	w.Focus = sim.Focus{Kind: sim.FocusSystem} // #1019: no focus: with the camera on your own vessel
 	v.Resize(160, 40)
 	out := v.Render(w, 0, 160, 40)
 	if !strings.Contains(out, "focus: ") {
@@ -747,5 +751,91 @@ func TestZoomMemoryDisambiguatesAcrossSystems(t *testing.T) {
 	}
 	if v.userZoom == zoomSolBody1 {
 		t.Errorf("new system's fresh fit accidentally matched Sol's remembered zoom (%v); systems are not disambiguated", zoomSolBody1)
+	}
+}
+
+// #1020 / ADR 0041 d1: a local vessel you are not flying draws solid DIM, in
+// its orbit and arrow, whatever colour the catalogue gave it. Every catalogue
+// vessel is the same yellow as your own orbit, so its own colour reads as you.
+// CountColor reads the per-cell tag, so no lipgloss profile is involved.
+func TestOtherVesselDrawsDimNotOwnColour(t *testing.T) {
+	for _, own := range []string{"#FFD93D", "#FF00FF"} {
+		v := NewOrbitView(ghostTestTheme())
+		v.Resize(200, 60)
+		w, ownR, _ := leoWorld(t)
+		a := w.ActiveCraft()
+		a.Color = "#FFD93D"
+		o := *a
+		o.ID = a.ID + 1
+		o.Name = "other"
+		o.Color = own
+		r := ownR.Norm() * 1.6
+		o.State.R = orbital.Vec3{X: r}
+		o.State.V = orbital.Vec3{Y: math.Sqrt(a.Primary.GravitationalParameter() / r)}
+		w.Crafts = append(w.Crafts, &o)
+
+		dim, yellow := lipgloss.Color(render.ColorDim), lipgloss.Color("#FFD93D")
+		v.Render(w, 0, 200, 60)
+		if n := v.canvas.CountColor(dim); n < 15 {
+			t.Errorf("other vessel colour %s: %d dim cells, want its orbit and arrow dim", own, n)
+		}
+		y1 := v.canvas.CountColor(yellow)
+		if y1 < 15 {
+			t.Errorf("own orbit lost its yellow: %d cells", y1)
+		}
+		if own == "#FF00FF" && v.canvas.CountColor(lipgloss.Color(own)) != 0 {
+			t.Errorf("other vessel still inked in its own colour %s", own)
+		}
+		// the arrow glyph is an overlay, which CountColor does not see
+		if own == "#FF00FF" && v.canvas.CountOverlayColor(lipgloss.Color(own)) != 0 {
+			t.Errorf("other vessel's arrow still inked in its own colour %s", own)
+		}
+
+		// Boundary: flying the other vessel swaps which orbit is yellow.
+		w.SetActiveCraftIdx(1)
+		v.Render(w, 0, 200, 60)
+		if n := v.canvas.CountColor(dim); n < 15 {
+			t.Errorf("after swap, %d dim cells: the first vessel should now be dim", n)
+		}
+		if own == "#FF00FF" && v.canvas.CountColor(lipgloss.Color(own)) == 0 {
+			t.Errorf("after swap the flown vessel lost its own colour %s", own)
+		}
+	}
+}
+
+// ADR 0072: the map canvas follows the player's Look, set through the same
+// SetSettings push every other preference uses.
+func TestOrbitViewCanvasFollowsTheLookSetting(t *testing.T) {
+	v := NewOrbitView(Theme{})
+	if v.canvas.Look() != widgets.LookDots {
+		t.Fatal("a fresh map is not on dots")
+	}
+	s := settings.Default()
+	for set, want := range map[settings.Look]widgets.Look{settings.LookSolidCoarse: widgets.LookSolidCoarse, settings.LookSolidFine: widgets.LookSolidFine} {
+		s.SetLook(set)
+		v.SetSettings(s)
+		if v.canvas.Look() != want {
+			t.Errorf("the canvas did not follow %q", set)
+		}
+	}
+	v.SetSettings(settings.Default())
+	if v.canvas.Look() != widgets.LookDots {
+		t.Error("the canvas did not return to dots")
+	}
+}
+
+// ADR 0072 slice 3: the Proximity scope and the OVERHEAD inset canvases are
+// made lazily, so they read the player's Look when asked for, not at creation.
+func TestInsetCanvasesFollowTheLookSetting(t *testing.T) {
+	v := NewOrbitView(Theme{})
+	s := settings.Default()
+	s.SetLook(settings.LookSolidFine)
+	v.SetSettings(s)
+	if v.centerlineCanvas().Look() != widgets.LookSolidFine || v.overheadCanvas().Look() != widgets.LookSolidFine {
+		t.Error("an inset canvas did not follow the solid look")
+	}
+	v.SetSettings(settings.Default())
+	if v.centerlineCanvas().Look() != widgets.LookDots || v.overheadCanvas().Look() != widgets.LookDots {
+		t.Error("an inset canvas did not return to dots")
 	}
 }

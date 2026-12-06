@@ -31,9 +31,9 @@ func TestDockPortStackRowsHandCounted(t *testing.T) {
 		parts []string
 		rows  int
 	}{
-		{"S-IVB", []string{"s-ivb-1"}, 12},             // 12
-		{"RCS Tug", []string{"rcs-tug"}, 4},            // 4
-		{"NTR tug", []string{"ntr-tug"}, 8},            // 8
+		{"S-IVB", []string{"s-ivb-1"}, 12},  // 12
+		{"RCS Tug", []string{"rcs-tug"}, 4}, // 4
+		{"NTR tug", []string{"ntr-tug"}, 8}, // 8
 		{"Endpoint Station", []string{"endpoint-station"}, 5},
 		// Descent 5 + sep 1 + Ascent 3 (no taper: both under 6).
 		{"Lander", []string{"lander-descent", "lander-ascent"}, 9},
@@ -351,8 +351,10 @@ func TestStackWidthMReadsTheWidestPartInMetres(t *testing.T) {
 	// Hand-written from ADR 0061 "Numbers"; booster pair = core + 2 x booster + 2 x 1.5 m.
 	want := map[string]float64{
 		"Apollo-TLI": 6.6, "Saturn-V": 10.06, "SLS-Block1": 18.8, "SLS-Orion": 18.8, "Raster-LS": 18.8,
-		"Falcon-9": 3.66, "Dragon": 4.0, "Falcon-9-Dragon": 4.0, "Falcon-9-Starlink-24": 4.1,
+		"Falcon-9": 3.7, "Falcon-Heavy": 14.1, "Dragon": 4.0, "Falcon-9-Dragon": 4.0, "Falcon-9-Starlink-24": 4.1,
 		"RCS-tug": 1.0, "Endpoint-Station": 4.76,
+		"Falcon-Heavy-Gateway": 14.1, "Falcon-Heavy-Europa-Clipper": 14.1, "Europa-Clipper": 4.0, // ADR 0073 S2: the boosters, then the 4.0 m probe
+		"Gateway": 3.0, // ADR 0073: the boosters set the first, PPE/HALO 3.0 m the second
 	}
 	for id, w := range want {
 		c := spacecraft.NewFromLoadout(id)

@@ -162,6 +162,9 @@ func TestPartToStage(t *testing.T) {
 		FuelCapacity:         2100000,
 		Thrust:               34000000,
 		Isp:                  263,
+		ThrustVac:            34000000, // flat part (isp_s only): vacuum thrust and both Isps are the stated ones
+		IspSL:                263,
+		IspVac:               263,
 		MonopropMass:         50,
 		MonopropCap:          60,
 		RCSThrust:            1000,
@@ -414,8 +417,9 @@ var adrDiameters = map[string]float64{
 	"dragon-crew":           4.0,
 	"dragon-trunk":          4.0,
 	"endpoint-station":      4.76,
-	"f9-s1":                 3.66,
-	"f9-s2":                 3.66,
+	"f9-s1":                 3.7,
+	"fh-boosters":           3.7,
+	"f9-s2":                 3.7,
 	"ground-station-lander": 4.76,
 	"heartbeat-keeper":      2.36,
 	"icps":                  5.0,
@@ -428,10 +432,14 @@ var adrDiameters = map[string]float64{
 	"kern-transfer":         6.6,
 	"lander":                4.22,
 	"lander-ascent":         4.29,
+	"lander-ascent-crewed":  4.29,
 	"lander-descent":        4.22,
 	"ntr-tug":               5.0,
 	"nudge-tug":             1.0,
 	"orion-cm":              5.03,
+	"ppe":                   3.0, // ADR 0073: widest published extent, PPE borrows HALO's until a figure is found
+	"halo":                  3.0,
+	"europa-clipper":        4.0, // ADR 0073 S2: the bus is 4 m deep, the widest published extent
 	"orion-esm":             4.5,
 	"packet-1":              3.66,
 	"packet-2":              3.66,
@@ -450,6 +458,7 @@ var adrDiameters = map[string]float64{
 	"service-module":        3.91,
 	"socket-ascent":         4.29,
 	"socket-descent":        4.22,
+	"lunar-relay":           1.5, // ADR 0065 decision 1
 	"spool-stage":           5.0,
 	"srb":                   3.7,
 	"starlink":              4.1,
@@ -465,8 +474,8 @@ func TestEveryPartCarriesItsPublishedDiameter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(adrDiameters) != 57 {
-		t.Fatalf("table has %d rows, want 57", len(adrDiameters))
+	if len(adrDiameters) != 63 {
+		t.Fatalf("table has %d rows, want 63", len(adrDiameters))
 	}
 	for id, want := range adrDiameters {
 		p, ok := parts[id]
@@ -504,5 +513,37 @@ func TestOverlayPartWithoutDiameterReadsZero(t *testing.T) {
 	}
 	if got := parts["user-part"].ToStage().DiameterM; got != 0 {
 		t.Errorf("overlay part with no diameter_m: Stage.DiameterM = %v, want 0", got)
+	}
+}
+
+// ADR 0067 decision 3: the landing computer's era is the command part's
+// nav_sigma_m. The crewed Lander and the Apollo stacks are Apollo-era; the
+// Uncrewed Lander and a Capsule are modern; and a loaded vessel whose stages
+// stored no sigma (the LM, stages 1-2 of Apollo-TLI) reads it from its catalog
+// run.
+func TestNavSigmaEraFollowsTheCommandPart(t *testing.T) {
+	for id, want := range map[string]bool{"Apollo-TLI": true, "Apollo-Stack": true, "Lander-Crewed": true, "Lander": false, "Capsule": false} {
+		along, across, ok := NewFromLoadout(id).NavSigma()
+		if ok != want {
+			t.Errorf("%s: Apollo-era = %v, want %v", id, ok, want)
+		}
+		if ok && (along != 2000 || across != 1000) {
+			t.Errorf("%s: sigma %v / %v, want 2000 / 1000", id, along, across)
+		}
+	}
+	c := NewFromLoadout("Apollo-TLI")
+	var lm []Stage
+	for _, st := range c.Stages {
+		if st.Name == "Descent" || st.Name == "Ascent" {
+			st.NavSigmaAlongM, st.NavSigmaAcrossM = 0, 0 // as a save stores it
+			lm = append(lm, st)
+		}
+	}
+	if len(lm) != 2 {
+		t.Fatalf("setup: %d LM stages", len(lm))
+	}
+	c.Stages = lm
+	if _, _, ok := c.NavSigma(); !ok {
+		t.Error("a loaded LM lost its Apollo era: the catalog run did not restore it")
 	}
 }

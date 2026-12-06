@@ -25,7 +25,6 @@ import (
 	"github.com/jasonfen/terminal-space-program/internal/settings"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
-	"github.com/jasonfen/terminal-space-program/internal/tui/readout"
 )
 
 type tierReading struct {
@@ -398,6 +397,24 @@ func engineWorstCaseFixtures(t *testing.T) []vabStagesFixture {
 			add(fmt.Sprintf("braking descent from %.0f m with a queue", alt), v.buildEngineBox(bw))
 		}
 	}
+	// ADR 0071 decision 7 (#1023): the TWR row's eng: cell on a counting landing burn.
+	ew := descendingMoonCraft(t, 20_000, 120)
+	ec := ew.ActiveCraft()
+	ec.Stages[0].LandingThrottle = 3.0 / 9
+	ec.Landing = &spacecraft.LandingAutopilot{Engaged: true, Phase: spacecraft.PhaseBrake}
+	add("landing burn on three engines", v.buildEngineBox(ew))
+	// ADR 0071 decision 6 (#1022): the booster badge on a ship climb, counting to the
+	// empty tank (DRY T-) and, once a landing works, to the cutoff.
+	sw, sc, step := shipClimbWorld(t)
+	step()
+	add("ship climb, no landing works", v.buildEngineBox(sw))
+	for i := 0; i < 20000; i++ {
+		if _, ok := sw.RecoveryCutIn(sc); ok {
+			break
+		}
+		step()
+	}
+	add("ship climb, a landing works", v.buildEngineBox(sw))
 	// ADR 0059 S5: the raise branch at its widest: the longest altitudes
 	// (geosynchronous, five digits), the longest countdown a Hall thruster
 	// gives (a lowering from there, three-digit days), waiting and climbing.
@@ -412,7 +429,7 @@ func engineWorstCaseFixtures(t *testing.T) []vabStagesFixture {
 	// Extreme braking readouts through the same format (the fixtures only
 	// reach a few of them).
 	for _, tc := range []struct{ alt, sec float64 }{{4000, 300}, {999999, 360000}} {
-		line := fmt.Sprintf("%s braking burn at %s  %s", hudNodeMarker, readout.Distance(tc.alt), readout.Countdown(secondsToDuration(tc.sec)))
+		line := brakeAtLine(tc.alt, tc.sec)
 		add(fmt.Sprintf("braking synth alt=%.0f in=%.0fs", tc.alt, tc.sec), []string{chipRowAt("node:", line, engineCols.value1)})
 	}
 	return out
@@ -425,14 +442,14 @@ func TestEngineWorstCaseFixturesReachEveryBranch(t *testing.T) {
 	joined := map[string]bool{}
 	for _, r := range engineWorstCaseFixtures(t) {
 		for _, l := range r.lines {
-			for _, want := range []string{"▸ in ", "▸ next approach", "left", "⚠ STALLED", "braking burn", "+10 [m]", "⚠", "Surf ", "Tgt ", "▸ raise", "▸ lower", "starts in", "● RAISE"} {
+			for _, want := range []string{"▸ in ", "▸ next approach", "left", "⚠ STALLED", "brake at", "+10 [m]", "⚠", "Surf ", "Tgt ", "▸ raise", "▸ lower", "starts in", "● RAISE", "eng:   3/9", "DRY T-", "core 100% T-"} {
 				if strings.Contains(l, want) {
 					joined[want] = true
 				}
 			}
 		}
 	}
-	for _, want := range []string{"▸ in ", "▸ next approach", "left", "⚠ STALLED", "braking burn", "+10 [m]", "⚠", "Surf ", "Tgt ", "▸ raise", "▸ lower", "starts in", "● RAISE"} {
+	for _, want := range []string{"▸ in ", "▸ next approach", "left", "⚠ STALLED", "brake at", "+10 [m]", "⚠", "Surf ", "Tgt ", "▸ raise", "▸ lower", "starts in", "● RAISE", "eng:   3/9", "DRY T-", "core 100% T-"} {
 		if !joined[want] {
 			t.Errorf("worst-case ENGINE fixtures never rendered %q", want)
 		}

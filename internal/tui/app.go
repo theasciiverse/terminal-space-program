@@ -149,6 +149,12 @@ type App struct {
 	maneuver   *screens.Maneuver
 	porkchop   *screens.Porkchop
 	menu       *screens.Menu
+	// targetMenu is the `t` card (ADR 0066 decision 2); targetMenuOpen says it is up.
+	targetMenu     *screens.TargetMenu
+	targetMenuOpen bool
+	// marksCard is the `y` surface-marks card (ADR 0066 decision 6).
+	marksCard     *screens.SurfaceMarksCard
+	marksCardOpen bool
 	// card is the one question on screen (ADR 0054, #633): the quit prompt
 	// or a flight ask (end flight, transpose, deploy, quickload), drawn
 	// over the dimmed screen. nil = no question is up.
@@ -230,6 +236,8 @@ type App struct {
 	// through this per-player sink instead of the host's local saves,
 	// and the local Saves surface (F5/F9, menu Save/Load) is disabled.
 	guestSave func(*sim.World) error
+	// guestLookSave persists a guest's F8 look on their roster row.
+	guestLookSave func(settings.Look) error
 	// recDir is where the Flight Recording files go (ADR 0062): the local
 	// saves dir's recordings/ by default, the session dir's per-player folder
 	// for a guest (SetRecordingsDir). recWorld is the World recording is
@@ -328,6 +336,8 @@ func New(scenario *sim.StartScenario) (*App, error) {
 		altBox:     screens.NewAltitudeBox(sth),
 		porkchop:   screens.NewPorkchop(sth),
 		menu:       screens.NewMenu(sth),
+		targetMenu: screens.NewTargetMenu(sth),
+		marksCard:  screens.NewSurfaceMarksCard(sth),
 		missions:   screens.NewMissions(sth),
 		spawn:      screens.NewSpawnCraft(sth),
 
@@ -355,6 +365,19 @@ func (a *App) World() *sim.World { return a.world }
 // replaces every local autosave write and the local Saves surface is
 // refused with a toast. v0.27 S3 (ADR 0034).
 func (a *App) SetGuestPersistence(sink func(*sim.World) error) { a.guestSave = sink }
+
+// Look is this seat's current look, for the serve layer's tests.
+func (a *App) Look() settings.Look { return a.orbitView.Settings().LookMode() }
+
+// SetGuestLook gives a guest seat its saved look and the sink F8 writes
+// to (their roster row, ADR 0072 decision 6). The host's settings.json
+// look, loaded at construction, is replaced so a guest never inherits it.
+func (a *App) SetGuestLook(l settings.Look, save func(settings.Look) error) {
+	s := a.orbitView.Settings()
+	s.SetLook(l)
+	a.orbitView.SetSettings(s)
+	a.guestLookSave = save
+}
 
 // SetRecordingsDir points the Flight Recording files at dir (the serve layer,
 // per player). Call before the first tick: the file opens then.
@@ -414,6 +437,36 @@ func (a *App) ResumeNewestAutosave() (string, error) {
 		return in.ID, nil
 	}
 	return "", errors.New("no readable autosave to resume")
+}
+
+// OfferResume is the solo launch's card (Jason, 2026-11-03): with a readable
+// autosave on disk, ask to resume it before flying the fresh default World.
+// y loads the newest one that loads (ResumeNewestAutosave); n keeps the new game.
+func (a *App) OfferResume() {
+	infos, err := save.List() // newest first
+	if err != nil {
+		return
+	}
+	for _, in := range infos {
+		if in.Lane != save.LaneAutosave || in.Unreadable {
+			continue
+		}
+		note := "saved " + in.Meta.SavedAt.Local().Format("Jan 2 15:04")
+		if v := in.Meta.ActiveVesselName; v != "" {
+			note = v + ", " + note
+		}
+		a.raiseCard(cardResume, screens.NewCard(a.screensTheme(), "Resume your last flight?", note,
+			[]screens.CardRow{yesRow("resume"), outRow("new game")}, 0),
+			func(a *App, id string) (tea.Model, tea.Cmd) {
+				if id == rowYes {
+					if _, err := a.ResumeNewestAutosave(); err != nil {
+						a.flashStatus("load", err)
+					}
+				}
+				return a, nil
+			})
+		return
+	}
 }
 
 // ResumedFromSave reports whether the World came from durable storage. A New
@@ -559,14 +612,23 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			burnMsgs = append(burnMsgs, e.Text)
 		}
 		a.world.PendingRaiseEvents = nil
+		for _, e := range a.world.PendingLandingEvents {
+			burnMsgs = append(burnMsgs, landingFlash(e))
+		}
+		a.world.PendingLandingEvents = nil
+		// ADR 0069 decision 12: a dropped stage N could not send home says why.
+		for _, e := range a.world.PendingRecoveryEvents {
+			burnMsgs = append(burnMsgs, e.CraftName+": "+e.Refusal)
+		}
+		a.world.PendingRecoveryEvents = nil
 		for c := range boostersLit {
-			if !sim.BoosterSolidsLit(c) && len(c.Stages) > 0 && c.Stages[0].LitWithAbove && c.Stages[0].FuelMass <= 0 {
+			if !sim.BoosterSolidsLit(c) && len(c.Stages) > 0 && c.Stages[0].LitWithAbove && c.Stages[0].FuelMass <= 0 && c.Stages[0].HeldKg <= 0 {
 				burnMsgs = append(burnMsgs, "boosters burned out")
 				break
 			}
 		}
 		if len(burnMsgs) > 0 {
-			a.flash(strings.Join(burnMsgs, " · "))
+			a.flashJoin(strings.Join(burnMsgs, " · "))
 		}
 		return a, sim.TickCmd(a.world.Clock.BaseStep)
 
@@ -694,6 +756,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					TargetGhostOwner: m.TargetGhostOwner,
 				}
 			}
+			verb := "planted"
+			if editedID != 0 {
+				verb = "edited"
+			}
+			a.world.RecordEvent(fmt.Sprintf("node %s: \u0394v %.0f m/s %s", verb, m.DV, m.Mode))
 			if overBudget {
 				// Same flash mechanism as every other planner outcome
 				// (ADR 0048 §1 — the one announcement helper).
@@ -804,6 +871,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					a.active = screenMissions
 					return a, nil
 				}
+				if apo, ok := a.orbitView.HitApsisButton(m.X, m.Y); ok {
+					a.toggleApsisWarp(apo)
+					return a, nil
+				}
 				if id, ok := a.orbitView.HitChip(m.X, m.Y); ok {
 					if id == settings.ChipNodes {
 						a.world.Clock.Paused = true
@@ -835,6 +906,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// canvas / body hits underneath. v0.9.6-polish.
 			if ctrl, ok := a.orbitView.HitNavballControl(m.X, m.Y); ok {
 				a.dispatchNavballControl(ctrl)
+				return a, nil
+			}
+			// NAVIGATION's [»] beside Ap / Pe: warp to 30 s before that apsis.
+			if apo, ok := a.orbitView.HitApsisButton(m.X, m.Y); ok {
+				a.toggleApsisWarp(apo)
 				return a, nil
 			}
 			// Chips are opaque overlays drawn over the canvas corners
@@ -961,6 +1037,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.cycleAutosaveInterval()
 			case screens.SettingsActionCycleEmptyReadings:
 				a.cycleEmptyReadings()
+			case screens.SettingsActionCycleLook:
+				a.cycleLook()
 			case screens.SettingsActionCycleRecordingWindow:
 				a.cycleRecordingWindow()
 			case screens.SettingsActionCancel:
@@ -979,6 +1057,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case tea.KeyMsg:
+		// Flight Recording: one row per press that moved a trim, the aim or the
+		// descent rate, with the resulting value (a.world may be replaced by a
+		// load, so the closure reads it at return).
+		in := a.world.InputSnapshot()
+		defer func() { a.world.RecordInputChanges(in) }()
 		// A key on the map clears any stale menu-opener (backToOpener).
 		if a.active == screenOrbit {
 			a.fromMenu = false
@@ -1056,6 +1139,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.chatOpen {
 			return a.handleChatKey(m)
 		}
+		// The target menu (ADR 0066) swallows every key but the warp keys.
+		if a.targetMenuOpen && !key.Matches(m, a.keys.WarpUp, a.keys.WarpDown, a.keys.CancelWarp) {
+			return a.handleTargetMenuKey(m)
+		}
+		if a.marksCardOpen && !key.Matches(m, a.keys.WarpUp, a.keys.WarpDown, a.keys.CancelWarp) {
+			return a.handleMarksCardKey(m)
+		}
 		// ~ opens chat from the flight view (ADR 0035 §4; U+007E, a
 		// different rune from the U+0060 boss key, and absent from every
 		// layout map so normalization passed it through untouched). Not
@@ -1126,12 +1216,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					NosePayloadPlan: a.spawn.SelectedNosePayloadPlan(),
 					ParentBodyID:    a.spawn.SelectedParentID(),
 					AltitudeM:       a.spawn.SelectedAltitudeM(),
+					Preset:          a.spawn.SelectedPreset(),
 					Inclination:     a.spawn.SelectedInclinationDeg(),
 					Retrograde:      a.spawn.SelectedRetrograde(),
 					Alongside:       a.spawn.SelectedAlongside(),
 					Launchpad:       a.spawn.SelectedLaunchpad(),
 					Latitude:        a.spawn.SelectedLatitudeDeg(),
 					LongitudeOffset: a.spawn.SelectedLongitudeEastDeg(),
+					Recover:         a.spawn.SelectedRecover(),
 				}
 				if c, err := a.world.SpawnCraft(spec); err == nil {
 					a.flash(fmt.Sprintf("spawned vessel %d (%s)", a.world.ActiveCraftIdx+1, c.Name))
@@ -1164,6 +1256,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.cycleAutosaveInterval()
 			case screens.SettingsActionCycleEmptyReadings:
 				a.cycleEmptyReadings()
+			case screens.SettingsActionCycleLook:
+				a.cycleLook()
 			case screens.SettingsActionCycleRecordingWindow:
 				a.cycleRecordingWindow()
 			case screens.SettingsActionCancel:
@@ -1252,6 +1346,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return a, nil
 				case key.Matches(m, a.keys.PlanCircularize):
 					a.doPlanCircularize()
+					a.closeManeuverToOrbit()
+					return a, nil
+				case key.Matches(m, a.keys.PlanDeorbit):
+					a.doPlanDeorbit()
+					a.closeManeuverToOrbit()
+					return a, nil
+				case key.Matches(m, a.keys.PlanDeorbitOnly):
+					a.doPlanDeorbitOnly()
 					a.closeManeuverToOrbit()
 					return a, nil
 				case key.Matches(m, a.keys.PlanRendezvous):
@@ -1512,6 +1614,18 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			a.toggleAutoWarpBurn()
 			return a, nil
+		case key.Matches(m, a.keys.ApsisWarp):
+			if a.world.RendezvousWarpEngaged() {
+				a.toast("rendezvous coast running — [/] to cancel")
+				return a, nil
+			}
+			wasOn := a.world.AutoWarpEngaged()
+			if a.world.CycleApsisWarp() {
+				a.world.RecordAction(missions.ActionAutoWarp)
+			} else if !wasOn {
+				a.refuse("apsis warp", "no apsis to warp to")
+			}
+			return a, nil
 		case key.Matches(m, a.keys.CancelWarp):
 			// Drop straight to 1× from any warp state: cancel Auto-Warp
 			// and reset Selected Warp to the 1× floor (WarpIdx 0). Pause
@@ -1605,6 +1719,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// the pointer-receiver Scale() is callable).
 			sys := a.world.System()
 			a.spawn.Reset(sys.Bodies, defaultParentID, designs, sys.Scale(), sys.Name, a.world.CommBandCoverage)
+			a.spawn.SetRecoverLZ(func(parentID string, lat, lon float64, need int) (string, bool) {
+				s, ok := a.world.RecoveryLZNear(parentID, lat, lon, need)
+				return s.Name, ok
+			})
 			a.active = screenSpawn
 			a.world.RecordAction(missions.ActionSpawnCraft) // ADR 0025 §7
 			return a, nil
@@ -1634,6 +1752,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// node fires, periapsis rises to match apoapsis, mission
 			// passes. Mirrors v0.7.4's `I` planter shape.
 			a.doPlanCircularize()
+			return a, nil
+		case key.Matches(m, a.keys.PlanDeorbit):
+			a.doPlanDeorbit()
+			return a, nil
+		case key.Matches(m, a.keys.PlanDeorbitOnly):
+			a.doPlanDeorbitOnly()
 			return a, nil
 		case key.Matches(m, a.keys.PlanRendezvous):
 			// v0.10.2+: `K` plants the recommended single-burn nudge
@@ -1713,6 +1837,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// The launch screen shares this OrbitView, so it declutters
 			// in step.
 			a.orbitView.SetDeclutter(!a.orbitView.Declutter())
+			return a, nil
+		case key.Matches(m, a.keys.Look):
+			a.cycleLook()
 			return a, nil
 		case key.Matches(m, a.keys.Inspect):
 			// Inspect (ADR 0041 §3 / #346): step the identity highlight
@@ -1800,10 +1927,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Pre-fix the attitude keys auto-started the burn, which
 		// was easy to trigger by accident.
 		case key.Matches(m, a.keys.ThrottleFull):
+			a.world.LandingHandOverThrottle() // ADR 0067: z/x give the raw throttle back, steering kept
 			a.world.SetThrottle(1.0)
 			a.world.RecordAction(missions.ActionThrottleFull) // ADR 0025 §7
 			return a, nil
 		case key.Matches(m, a.keys.ThrottleCut):
+			a.world.LandingHandOverThrottle()
 			a.world.SetThrottle(0)
 			a.world.RecordAction(missions.ActionThrottleCut) // ADR 0025 §7
 			return a, nil
@@ -1815,18 +1944,22 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return a, nil
 		case key.Matches(m, a.keys.ThrottleUp):
+			a.world.LandingHandOverThrottle() // playtest Q4a: Z/X are the throttle everywhere; under Site+ they take it, steering kept
 			a.world.AdjustThrottle(0.1)
 			a.world.RecordAction(missions.ActionThrottleUp) // ADR 0025 §7
 			return a, nil
 		case key.Matches(m, a.keys.ThrottleDown):
+			a.world.LandingHandOverThrottle() // playtest Q4a: Z/X are the throttle everywhere; under Site+ they take it, steering kept
 			a.world.AdjustThrottle(-0.1)
 			a.world.RecordAction(missions.ActionThrottleDown) // ADR 0025 §7
 			return a, nil
 		case key.Matches(m, a.keys.ThrottleUpFine):
+			a.world.LandingHandOverThrottle() // playtest Q4a: Z/X are the throttle everywhere; under Site+ they take it, steering kept
 			a.world.AdjustThrottle(0.01)
 			a.world.RecordAction(missions.ActionThrottleUp) // ADR 0025 §7
 			return a, nil
 		case key.Matches(m, a.keys.ThrottleDownFine):
+			a.world.LandingHandOverThrottle() // playtest Q4a: Z/X are the throttle everywhere; under Site+ they take it, steering kept
 			a.world.AdjustThrottle(-0.01)
 			a.world.RecordAction(missions.ActionThrottleDown) // ADR 0025 §7
 			return a, nil
@@ -1843,14 +1976,37 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.handleAttitudeIntent(sim.IntentNormalMinus)
 			return a, nil
 		case key.Matches(m, a.keys.AttitudeRadialOut):
+			if a.siteSink(-sim.RODStepMps) {
+				return a, nil
+			}
 			a.handleAttitudeIntent(sim.IntentRadialOut)
 			return a, nil
 		case key.Matches(m, a.keys.AttitudeRadialIn):
+			if a.siteSink(+sim.RODStepMps) {
+				return a, nil
+			}
 			a.handleAttitudeIntent(sim.IntentRadialIn)
+			return a, nil
+		case key.Matches(m, a.keys.SinkFasterFine):
+			a.siteSink(-sim.RODFineStepMps)
+			return a, nil
+		case key.Matches(m, a.keys.SinkSlowerFine):
+			a.siteSink(+sim.RODFineStepMps)
 			return a, nil
 		case key.Matches(m, a.keys.ToggleBurn):
 			wasBurning := a.world.ActiveCraft() != nil && a.world.ActiveCraft().ManualBurn != nil
+			tookEngine := a.world.LandingTakeEngine() // playtest P1: b under Site+ switches it off
 			a.world.ToggleManualBurn()
+			if c := a.world.ActiveCraft(); tookEngine && c != nil {
+				switch {
+				case c.ManualBurn != nil:
+					a.flash("Site+ off: engine lit by hand")
+				case wasBurning:
+					a.flash("Site+ off: engine cut by hand")
+				default:
+					a.flash("Site+ off")
+				}
+			}
 			a.world.RecordAction(missions.ActionToggleBurn) // ADR 0025 §7
 			// Ignite only when the engine actually lit (not on a cut, and
 			// not when throttle/fuel/command refused it): Flight School's
@@ -2022,12 +2178,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.flash(fmt.Sprintf("transpose failed: %v", err))
 			}
 			return a, nil
+		case key.Matches(m, a.keys.SurfaceMarks) && a.active == screenOrbit:
+			a.marksCard.Open()
+			a.marksCardOpen = true
+			return a, nil
 		case key.Matches(m, a.keys.CycleTarget):
 			if a.active == screenBodyInfo {
 				// #495 (B3): on body info `t` aims at the body SHOWN, not
 				// the nearest-first cycle step. A deliberate per-screen
 				// meaning; the map's cycle is unchanged.
 				a.doTargetShownBody()
+				return a, nil
+			}
+			if a.active == screenOrbit {
+				a.targetMenu.Open(a.world)
+				a.targetMenuOpen = true
 				return a, nil
 			}
 			a.world.CycleTarget(true)
@@ -2067,6 +2232,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if a.active != screenOrbit {
 				return a, nil
 			}
+			if a.siteAimHeld() { // ADR 0067 decision 6: under Site+ auto the arrows move the aim
+				a.world.NudgeLandingAim(+1, 0, false)
+				return a, nil
+			}
 			if a.world.NudgeInertialHold(-spacecraft.HeadingTrimStepRad, 0) { // ADR 0063: under Inertial → turns the held nose right
 				return a, nil
 			}
@@ -2084,6 +2253,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if a.active != screenOrbit {
 				return a, nil
 			}
+			if a.siteAimHeld() { // ADR 0067 decision 6: under Site+ auto the arrows move the aim
+				a.world.NudgeLandingAim(-1, 0, false)
+				return a, nil
+			}
 			if a.world.NudgeInertialHold(+spacecraft.HeadingTrimStepRad, 0) {
 				return a, nil
 			}
@@ -2096,6 +2269,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		case key.Matches(m, a.keys.HeadingTrimNorth):
 			if a.active != screenOrbit { // see PitchTrimEast above
+				return a, nil
+			}
+			if a.siteAimHeld() { // ADR 0067 decision 6: under Site+ auto the arrows move the aim
+				a.world.NudgeLandingAim(0, -1, false)
 				return a, nil
 			}
 			// ADR 0049 decision 9 (key moved to ↑ by ADR 0052): offsetRad IS
@@ -2124,6 +2301,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if a.active != screenOrbit {
 				return a, nil
 			}
+			if a.siteAimHeld() { // ADR 0067 decision 6: under Site+ auto the arrows move the aim
+				a.world.NudgeLandingAim(0, +1, false)
+				return a, nil
+			}
 			if a.world.NudgeInertialHold(0, -spacecraft.PitchTrimStepRad) {
 				return a, nil
 			}
@@ -2141,6 +2322,21 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// 1° per press. Same flight-screen-only gate and same signs as
 			// the plain arrows above.
 			if a.active != screenOrbit {
+				return a, nil
+			}
+			if a.siteAimHeld() { // alt: a tenth of the rung
+				var al, ac int
+				switch {
+				case key.Matches(m, a.keys.PitchTrimEastFine):
+					al = +1
+				case key.Matches(m, a.keys.PitchTrimWestFine):
+					al = -1
+				case key.Matches(m, a.keys.HeadingTrimNorthFine):
+					ac = -1
+				default:
+					ac = +1
+				}
+				a.world.NudgeLandingAim(al, ac, true)
 				return a, nil
 			}
 			// ADR 0055: in PORT alt is 0.25° across the port face. Only the
@@ -2197,11 +2393,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		case key.Matches(m, a.keys.PitchTrimReset):
 			// ADR 0049 decision 9 widened this to reset both trims.
+			a.world.NoteTrimReset()
 			if c := a.world.ActiveCraft(); c != nil {
 				c.PitchTrim = 0
 				c.HeadingTrim = 0
 				c.PortPitchTrim = 0 // ADR 0055: | clears whichever pair is live
 				c.PortYawTrim = 0
+			}
+			if a.siteAimHeld() { // under Site+ auto | re-aims the computer's site
+				a.world.ClearLandingAim()
 			}
 			return a, nil
 		case key.Matches(m, a.keys.Stage):
@@ -2218,6 +2418,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// example, "dropped S-IC, 2 stages left"). Captured before
 			// the call since StageActive reslices Stages out from under
 			// the pre-drop bottom entry.
+			if c := a.world.ActiveCraft(); c != nil && c.CutParachute() { // ADR 0069 decision 7: no guard, no way back
+				a.flash("chute cut")
+				return a, nil
+			}
 			droppedName := ""
 			if c := a.world.ActiveCraft(); c != nil && len(c.Stages) > 0 {
 				droppedName = c.Stages[0].Name
@@ -2254,7 +2458,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// action," no new keybinding. Falls through to the normal
 				// no-op flash when there's no stowed chute to arm.
 				if c := a.world.ActiveCraft(); c != nil && c.ArmParachute() {
-					a.flash("parachute ARMED — auto-deploys in atmosphere")
+					a.flash("parachute ARMED, opens 1.8 km up")
 				} else {
 					a.flash("stage: cannot drop the only remaining stage")
 				}
@@ -2397,6 +2601,24 @@ func (a *App) loadWorldByID(id string) error {
 	if err != nil {
 		return err
 	}
+	a.adoptLoadedWorld(w, id)
+	return nil
+}
+
+// LoadSaveID is the --load start: the same world swap as the Load menu.
+func (a *App) LoadSaveID(id string) error { return a.loadWorldByID(id) }
+
+// LoadSavePath is --load with a file path; same validation as LoadSaveID.
+func (a *App) LoadSavePath(path string) error {
+	w, err := save.Load(path)
+	if err != nil {
+		return err
+	}
+	a.adoptLoadedWorld(w, path)
+	return nil
+}
+
+func (a *App) adoptLoadedWorld(w *sim.World, id string) {
 	a.world, a.resumed = w, true
 	// The loaded world starts with the nil ("all enabled") default; re-apply
 	// the player's program toggles so a load respects them. v0.21 Slice 7.
@@ -2406,7 +2628,6 @@ func (a *App) loadWorldByID(id string) error {
 	a.fromMenu = false // a load lands on the map, never back on the menu (Q3)
 	a.menuHeld = false // the new world's own pause state applies
 	a.active = screenOrbit
-	return nil
 }
 
 // appCard is the one card the App has up (ADR 0054, #633): the shared
@@ -2437,6 +2658,8 @@ const (
 	cardSpread
 	cardStopSpread
 	cardQuickload
+	cardResume
+	cardDeleteSite
 )
 
 // card row IDs for the flight asks.
@@ -2705,9 +2928,10 @@ func (a *App) handleAltBoxKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 // box already was the deliberate step.
 func (a *App) askRaise(c *spacecraft.Spacecraft, altM float64) {
 	dv, prop, dur := sim.RaisePlan(c, altM)
-	note := fmt.Sprintf("%s · %.1f kg argon\n%s at %.2f N", readout.DeltaV(dv), prop, readout.Duration(dur), c.Thrust)
+	word := c.LitPropellant()
+	note := fmt.Sprintf("%s · %.1f kg %s\n%s at %.2f N", readout.DeltaV(dv), prop, word, readout.Duration(dur), c.Thrust)
 	if have := c.ActiveStageFuel(); prop > have {
-		note = fmt.Sprintf("%s · %.1f kg argon, tank holds %.1f kg", readout.DeltaV(dv), prop, have)
+		note = fmt.Sprintf("%s · %.1f kg %s, tank holds %.1f kg", readout.DeltaV(dv), prop, word, have)
 	}
 	verb := "Raise"
 	if altM < orbitalSemiMajor(c)-c.Primary.RadiusMeters() {
@@ -2933,6 +3157,25 @@ func (a *App) maybeAutosave(now time.Time) {
 	a.autosaveFailing = err != nil
 }
 
+// siteSink is e / q (alt: fine) under an engaged Site+ in SITE (playtest Q4a):
+// step the descent rate in approach and final, steering kept. delta + is a
+// slower sink. With RCS armed the keys are not ours (S5). Reports consumed.
+func (a *App) siteSink(delta float64) bool {
+	c := a.world.ActiveCraft()
+	if c == nil || a.world.NavMode != sim.NavSite || c.EngineMode == spacecraft.EngineRCS {
+		return false
+	}
+	return a.world.LandingROD(delta)
+}
+
+// siteAimHeld: the Site+ autopilot (N) owns the nose, so the arrows move its aim
+// (ADR 0067 decision 6) and never pile surface trims. Under the q nose hold
+// (P33) this is false and the arrows trim as on s.
+func (a *App) siteAimHeld() bool {
+	c := a.world.ActiveCraft()
+	return c != nil && c.AttitudeMode == spacecraft.BurnSite && c.Landing.Owns()
+}
+
 // portTrim is the arrow keys' PORT branch (ADR 0055 decision 4): with
 // NavMode PORT the arrows tip the nose across the port face instead of
 // trimming off the local horizon. dUp / dRight are radians toward the face's
@@ -2967,7 +3210,59 @@ func (a *App) handleAttitudeKey(mode spacecraft.BurnMode) {
 		a.world.FireRCSPulse(mode)
 		return
 	}
+	if mode == spacecraft.BurnSite { // fix E (P7): q in SITE is the guidance nose hold; N flies everything
+		if err := a.world.EngageLandingNoseHold(); err != nil {
+			a.refuse("site hold", siteHoldRefusal(err))
+		}
+		return
+	}
 	a.world.SetAttitudeMode(mode)
+}
+
+// siteHoldRefusal is one factual footer line for a refused q in SITE (ADR 0067
+// decision 10): N's own lines, thrust under weight, or the signed shortfall of
+// the reserve-throttle stop (+ long, U+2212 short; across with R / L).
+func siteHoldRefusal(err error) string {
+	var reach *sim.SiteHoldReachError
+	if !errors.As(err, &reach) {
+		return err.Error()
+	}
+	if math.Abs(reach.AlongM) >= math.Abs(reach.CrossM) {
+		return "stop " + signedDistance(reach.AlongM) + " at reserve throttle"
+	}
+	side := "R"
+	if reach.CrossM < 0 {
+		side = "L"
+	}
+	return "stop " + readout.Distance(math.Abs(reach.CrossM)) + " " + side + " at reserve throttle"
+}
+
+// signedDistance is a distance with the `+` long / U+2212 short sign of miss:.
+func signedDistance(m float64) string {
+	if m < 0 {
+		return "\u2212" + readout.Distance(-m)
+	}
+	return "+" + readout.Distance(m)
+}
+
+// landingFlash is the Event Flash for the landing autopilot's contact (ADR
+// 0067 decision 5): the true distance from the real site.
+func landingFlash(e sim.LandingEvent) string {
+	if e.Update { // P20: the ground moved the computer's site
+		if e.Background { // another vessel's ground: say whose
+			return fmt.Sprintf("⚑ update: %s site moved %s", e.CraftName, readout.Distance(e.DistanceM))
+		}
+		return fmt.Sprintf("⚑ update: site moved %s", readout.Distance(e.DistanceM))
+	}
+	verb := "landed"
+	if e.Crashed {
+		verb = "crashed"
+	}
+	s := fmt.Sprintf("%s %s %s from %s", e.CraftName, verb, readout.Distance(e.DistanceM), e.SiteName)
+	if e.OutOfReach && !e.Crashed {
+		s += " (out of reach)"
+	}
+	return s
 }
 
 // handleAttitudeIntent translates the player's SAS-axis input through
@@ -2978,7 +3273,7 @@ func (a *App) handleAttitudeKey(mode spacecraft.BurnMode) {
 // velocity, and radial± to BurnTarget / BurnAntiTarget (toward / away
 // from the bound craft target). v0.9.3+.
 func (a *App) handleAttitudeIntent(intent sim.AttitudeIntent) {
-	a.handleAttitudeKey(a.world.ResolveAttitudeIntent(intent))
+	a.handleAttitudeKey(a.world.ResolveKeyIntent(intent))
 }
 
 // sasModeLabel maps the World.InstantSAS opt-out to the player-facing
@@ -3019,7 +3314,7 @@ func (a *App) dispatchNavballControl(ctrl screens.NavballControlID) {
 	case screens.NavballControlRadialIn:
 		a.handleAttitudeIntent(sim.IntentRadialIn)
 	case screens.NavballControlRCS:
-		a.world.CycleEngineMode()
+		a.world.ToggleRCS()
 		state := "off"
 		if a.world.RCSActive() {
 			state = "on"
@@ -3285,6 +3580,9 @@ func (a *App) capturingText() bool {
 		return true
 	}
 	if a.altBox.CapturingText() {
+		return true
+	}
+	if a.targetMenuOpen && a.targetMenu.CapturingText() {
 		return true
 	}
 	switch a.active {
@@ -3730,6 +4028,19 @@ func (a *App) toggleAutoWarpBurn() bool {
 	return true
 }
 
+// toggleApsisWarp is NAVIGATION's [»] beside Ap (apo) or Pe: Auto-Warp to
+// 30 s before that apsis, or cancel it. Refused during a rendezvous coast
+// for the same reason as toggleAutoWarpBurn (#259).
+func (a *App) toggleApsisWarp(apo bool) {
+	if a.world.RendezvousWarpEngaged() {
+		a.toast("rendezvous coast running — [/] to cancel")
+		return
+	}
+	if a.world.ToggleApsisWarp(apo) {
+		a.world.RecordAction(missions.ActionAutoWarp)
+	}
+}
+
 // retrimInLaunchWindowLead is G's and [»Burn]'s answer on the pad once the
 // launch window is inside its 30 s lead (review #582 L3): nothing to warp
 // to, so it turns the heading to the window's and says so. Reports whether
@@ -3821,6 +4132,12 @@ func (a *App) commitInspect() {
 		a.world.SetTargetCraft(idx)
 	case screens.InspectGhost:
 		a.world.SetTargetGhost(ref.Owner, ref.CraftID)
+	case screens.InspectSite:
+		if ref.Owner != "" {
+			a.world.SetTargetPartnerSite(ref.Owner, ref.SiteID)
+		} else {
+			a.world.SetTargetSite(ref.SiteID)
+		}
 	default:
 		a.toast(fmt.Sprintf("%s can't be a target", name))
 		return
@@ -3858,6 +4175,10 @@ func (a *App) toggleChip(c settings.Chip) {
 	s := a.orbitView.Settings()
 	s.SetChip(c, !s.ChipEnabled(c))
 	a.orbitView.SetSettings(s)
+	// A guest never writes settings.json: it is the host's file.
+	if a.guestSave != nil {
+		return
+	}
 	if err := settings.Save(s); err != nil {
 		a.flash(fmt.Sprintf("settings save failed: %v", err))
 	}
@@ -3893,6 +4214,10 @@ func (a *App) toggleMissionProgram(tutorial bool) {
 	}
 	a.orbitView.SetSettings(s)
 	a.world.SetEnabledMissionPrograms(enabledProgramsFromSettings(s))
+	// A guest never writes settings.json: it is the host's file.
+	if a.guestSave != nil {
+		return
+	}
 	if err := settings.Save(s); err != nil {
 		a.flash(fmt.Sprintf("settings save failed: %v", err))
 	}
@@ -3943,6 +4268,28 @@ func (a *App) cycleEmptyReadings() {
 	}
 }
 
+// cycleLook advances the Look (ADR 0072) and names the new one in a flash.
+// A guest never writes settings.json (every seat shares the host's file);
+// their look goes to their roster row through guestLookSave.
+func (a *App) cycleLook() {
+	s := a.orbitView.Settings()
+	s.SetLook(settings.NextLook(s.LookMode()))
+	a.orbitView.SetSettings(s)
+	switch {
+	case a.guestSave == nil:
+		if err := settings.Save(s); err != nil {
+			a.flash(fmt.Sprintf("settings save failed: %v", err))
+			return
+		}
+	case a.guestLookSave != nil:
+		if err := a.guestLookSave(s.LookMode()); err != nil {
+			a.flash("look not saved on the roster")
+			return
+		}
+	}
+	a.flash("look: " + s.LookMode().Label())
+}
+
 // cycleLayout advances the keyboard layout to the next in cycle order and
 // persists it to settings.json immediately (ADR 0022) — mirroring
 // toggleChip's persist-on-change. The Settings value carried in orbitView is
@@ -3979,6 +4326,22 @@ const flashLifetime = 3 * time.Second
 func (a *App) flash(text string) {
 	a.statusMsg = text
 	a.statusExpires = time.Now().Add(flashLifetime)
+}
+
+// flashJoin is flash for events that arrive a tick apart (Falcon Heavy's two
+// booster landings, 0.25 s): while a flash is live the new text is appended
+// (" · ") and the lifetime restarts, so the first is not wiped. The border
+// holds width-6 cells; whole oldest parts drop first (R4), and a lone part too
+// long for it is left to the footer as before.
+func (a *App) flashJoin(text string) {
+	if a.statusMsg != "" && time.Now().Before(a.statusExpires) {
+		parts := append(strings.Split(a.statusMsg, " · "), text)
+		for len(parts) > 1 && a.width > 0 && lipgloss.Width(strings.Join(parts, " · ")) > a.width-6 {
+			parts = parts[1:]
+		}
+		text = strings.Join(parts, " · ")
+	}
+	a.flash(text)
 }
 
 // flashBump is the bottom-edge consumer of World.LastBumpEvent (ADR 0053
@@ -4252,6 +4615,12 @@ func (a *App) View() string {
 	// point of asking is defeated if a stale toast or an open chat draft
 	// could hide the question. The map is dimmed under it and the clock is
 	// not held (Jason 2026-10-12, conflict 1).
+	if a.targetMenuOpen && a.card == nil {
+		base = a.cardOver(base, a.targetMenu.Render(), screens.CardW)
+	}
+	if a.marksCardOpen && a.card == nil {
+		base = a.cardOver(base, a.marksCard.Render(a.orbitView.Settings().ChipEnabled), screens.CardW)
+	}
 	if a.card != nil {
 		// Raised from the pause menu, the quit card replaces the pause card
 		// rather than stacking on it (its edges would show above and below).
@@ -4466,7 +4835,11 @@ func (a *App) activeCraftNodes() []sim.ManeuverNode {
 // the row's live-burn branch, a queued node by its burn start (or its
 // trigger event while it waits to resolve). Empty when nothing is planted
 // or firing.
-func (a *App) plantedBurnSummary() string {
+func (a *App) plantedBurnSummary() string { return a.plantedBurnSummaryExcept("") }
+
+// plantedBurnSummaryExcept is plantedBurnSummary ignoring queued nodes tagged
+// skipKey: N replaces its own node, so only other burns block it.
+func (a *App) plantedBurnSummaryExcept(skipKey string) string {
 	c := a.world.ActiveCraft()
 	if c == nil {
 		return ""
@@ -4474,10 +4847,17 @@ func (a *App) plantedBurnSummary() string {
 	if ab := c.ActiveBurn; ab != nil {
 		return fmt.Sprintf("%s %s left, firing", ab.Mode, readout.DeltaV(ab.DVRemaining))
 	}
-	if len(c.Nodes) == 0 {
+	var n spacecraft.ManeuverNode
+	found := false
+	for _, q := range c.Nodes {
+		if skipKey == "" || (q.AdvisoryKey != skipKey && !(skipKey == sim.AdvisoryKeyDeorbit && (q.AdvisoryKey == sim.AdvisoryKeyEntry || q.AdvisoryKey == sim.AdvisoryKeyCorrection))) { // N's entry burn goes with its boostback
+			n, found = q, true
+			break
+		}
+	}
+	if !found {
 		return ""
 	}
-	n := c.Nodes[0]
 	if !n.IsResolved() {
 		return fmt.Sprintf("%s %s, %s", n.Mode, readout.DeltaV(n.DV), n.Event)
 	}
@@ -4544,6 +4924,112 @@ func (a *App) doPlanTransfer() {
 		// keybinding. Refuse out loud like every sibling guard does.
 		a.refuse("transfer", "no target — press t to aim at a body")
 	}
+}
+
+// doPlanDeorbit executes `N`: plant the retro burn that stops the vessel on the
+// targeted site (ADR 0066 decision 21), replacing its own earlier node. Shared
+// by the map binding and the planner's QUICK PLANS block.
+func (a *App) doPlanDeorbit() {
+	if !a.world.CraftVisibleHere() {
+		a.refuseDeorbit("vessel not in this system")
+		return
+	}
+	if planted := a.plantedBurnSummaryExcept(sim.AdvisoryKeyDeorbit); planted != "" {
+		a.refuseDeorbit(fmt.Sprintf("a burn is already planted (%s); clear it in [m] first", planted))
+		return
+	}
+	plan, err := a.world.PlanDeorbitAndEngage() // playtest P3: N is the "land itself" key
+	if plan == nil && err == nil { // already descending: engaged from here, no new burn
+		a.flash("Site+ auto: landing from here")
+		return
+	}
+	var reach *sim.SiteHoldReachError
+	if plan == nil && (errors.As(err, &reach) || errors.Is(err, sim.ErrSiteHoldUnderWeight) || errors.Is(err, sim.ErrSiteHoldCannotStop)) {
+		a.refuse("site hold", siteHoldRefusal(err))
+		return
+	}
+	if plan == nil {
+		a.refuseDeorbit(deorbitRefusal(err))
+		return
+	}
+	if err != nil { // planted, but Site+ would not engage
+		a.refuse("site hold", siteHoldRefusal(err))
+		return
+	}
+	a.flash(deorbitFlash(plan))
+}
+
+// doPlanDeorbitOnly executes `B` (ADR 0067 P35): the same node, footer and
+// refusals as `N`, but nothing is engaged and the hold is left as it was.
+func (a *App) doPlanDeorbitOnly() {
+	if !a.world.CraftVisibleHere() {
+		a.refuseDeorbit("vessel not in this system")
+		return
+	}
+	if planted := a.plantedBurnSummaryExcept(sim.AdvisoryKeyDeorbit); planted != "" {
+		a.refuseDeorbit(fmt.Sprintf("a burn is already planted (%s); clear it in [m] first", planted))
+		return
+	}
+	plan, err := a.world.PlanDeorbitOnly()
+	if err != nil {
+		a.refuseDeorbit(deorbitRefusal(err))
+		return
+	}
+	a.flash(deorbitFlash(plan))
+}
+
+// refuseDeorbit is the footer line for a refused B or N, and its recording row.
+func (a *App) refuseDeorbit(reason string) {
+	a.refuse("deorbit", reason)
+	a.world.RecordDeorbitRefusal(reason)
+}
+
+// deorbitFlash is the footer line for a planted deorbit or boostback (`N` and `B`).
+func deorbitFlash(plan *sim.DeorbitPlan) string {
+	aim := "stop"
+	if plan.Impact {
+		aim = "impact"
+	}
+	side := "long"
+	long := plan.LongM
+	if long < 0 {
+		side, long = "short", -long
+	}
+	if plan.Boostback { // ADR 0069 decision 14: no "retro", the burn is not against the whole velocity
+		entry := ""
+		if plan.EntryDV > 0 {
+			entry = ", entry " + readout.DeltaV(plan.EntryDV)
+		}
+		return fmt.Sprintf("boostback onto %s → %s in %s, %s %s %s%s",
+			plan.Site, readout.DeltaV(plan.DV), readout.Duration(plan.In), aim, readout.Distance(long), side, entry)
+	}
+	return fmt.Sprintf("deorbit onto %s → %s retro in %s, %s %s %s",
+		plan.Site, readout.DeltaV(plan.DV), readout.Duration(plan.In), aim, readout.Distance(long), side)
+}
+
+// shortAngle is readout.Angle without trailing zeros ("4.2°", "78°").
+func shortAngle(deg float64) string {
+	s := strings.TrimSuffix(readout.Angle(deg), "°")
+	if strings.Contains(s, ".") {
+		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	}
+	return s + "°"
+}
+
+// deorbitRefusal is one factual footer line for a refused N.
+func deorbitRefusal(err error) string {
+	var off *sim.DeorbitOffTrackError
+	if !errors.As(err, &off) {
+		return err.Error()
+	}
+	hemi := "N"
+	if off.LatDeg < 0 {
+		hemi = "S"
+	}
+	if off.Reaches {
+		return fmt.Sprintf("site %s off your track, under it in %s", shortAngle(off.OffDeg), readout.Duration(off.UnderIn))
+	}
+	return fmt.Sprintf("site at %s%s, your orbit reaches %s", shortAngle(math.Abs(off.LatDeg)), hemi, shortAngle(off.ReachDeg))
 }
 
 // doPlanPlaneMatch executes `I`: plant a plane-match burn. See
@@ -4706,4 +5192,85 @@ func (a *App) doRefinePlan() {
 // orbitalSemiMajor is craft c's semi-major axis about its primary, metres.
 func orbitalSemiMajor(c *spacecraft.Spacecraft) float64 {
 	return orbital.ElementsFromState(c.State.R, c.State.V, c.Primary.GravitationalParameter()).A
+}
+
+// handleMarksCardKey routes a key while the `y` card is up.
+func (a *App) handleMarksCardKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	chip, flip, closeCard := a.marksCard.HandleKey(m.String())
+	if flip {
+		a.toggleChip(chip)
+	}
+	if closeCard {
+		a.marksCardOpen = false
+	}
+	return a, nil
+}
+
+// handleTargetMenuKey routes a key while the `t` card is up. esc closes it,
+// `t` or enter aim at the highlighted row (what one `t` press aimed at before
+// the menu), `r` renames and `d` deletes a site you own.
+func (a *App) handleTargetMenuKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch a.targetMenu.HandleKey(m.String()) {
+	case screens.TargetMenuClose:
+		a.targetMenuOpen = false
+	case screens.TargetMenuCommit:
+		if r, ok := a.targetMenu.Row(); ok {
+			a.targetMenuOpen = false
+			a.commitTargetRow(r)
+		}
+	case screens.TargetMenuRename:
+		if r, ok := a.targetMenu.Row(); ok && a.world.RenameSite(r.SiteID, a.targetMenu.RenameText()) {
+			a.targetMenu.Refresh(a.world)
+		}
+	case screens.TargetMenuDelete:
+		if r, ok := a.targetMenu.Row(); ok {
+			a.askDeleteSite(r)
+		}
+	case screens.TargetMenuAddLZ, screens.TargetMenuDropLZ:
+		// HandleKey returned which; the key is the action, so read it again.
+		if r, ok := a.targetMenu.Row(); ok {
+			if m.String() == "+" {
+				a.world.AddLZ(r.SiteID)
+			} else {
+				a.world.RemoveLZ(r.SiteID)
+			}
+			a.targetMenu.Refresh(a.world)
+		}
+	}
+	return a, nil
+}
+
+// commitTargetRow aims at a menu row through the same setters the cycle used
+// and records the cycle_target action, so every event gate works unchanged.
+func (a *App) commitTargetRow(r sim.TargetRow) {
+	switch r.Kind {
+	case sim.TargetBody:
+		a.world.SetTargetBody(r.BodyIdx)
+	case sim.TargetCraft:
+		if _, idx, ok := a.world.CraftByID(r.CraftID); ok {
+			a.world.SetTargetCraft(idx)
+		}
+	case sim.TargetGhost:
+		a.world.SetTargetGhost(r.GhostOwner, r.CraftID)
+	case sim.TargetSite:
+		if r.GhostOwner != "" { // a partner's site (PARTNERS group)
+			a.world.SetTargetPartnerSiteLZ(r.GhostOwner, r.SiteID, r.LZ)
+		} else {
+			a.world.SetTargetSiteLZ(r.SiteID, r.LZ)
+		}
+	}
+	a.world.RecordAction(missions.ActionCycleTarget) // ADR 0025 §7
+}
+
+// askDeleteSite raises the delete card for a site you own (ADR 0066 decision 7).
+func (a *App) askDeleteSite(r sim.TargetRow) {
+	a.raiseCard(cardDeleteSite, screens.NewCard(a.screensTheme(), "Delete "+r.Name+"?", "",
+		[]screens.CardRow{yesRow("delete it"), outRow("keep it")}, 1),
+		func(a *App, id string) (tea.Model, tea.Cmd) {
+			if id == rowYes && a.world.RemoveSite(r.SiteID) {
+				a.targetMenu.Refresh(a.world)
+				a.flash("deleted " + r.Name)
+			}
+			return a, nil
+		})
 }

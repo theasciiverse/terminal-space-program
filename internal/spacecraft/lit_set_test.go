@@ -143,19 +143,19 @@ func TestStackStatsHandWorkedLitSet(t *testing.T) {
 // together with the retune.
 func TestOnlyBoosterLoadoutsAreMarked(t *testing.T) {
 	for _, id := range LoadoutOrder {
-		want := id == "SLS-Block1" || id == "SLS-Orion" || id == "Raster-LS"
+		want := id == "SLS-Block1" || id == "SLS-Orion" || id == "Raster-LS" || id == "Falcon-Heavy" || id == "Falcon-Heavy-Gateway" || id == "Falcon-Heavy-Europa-Clipper"
 		for i, st := range Loadouts[id].Stages {
 			if got := st.LitWithAbove; got != (want && i == 0) {
 				t.Errorf("%s stage %d (%s) LitWithAbove = %v, want %v", id, i, st.Name, got, want && i == 0)
 			}
 		}
 	}
-	// The shipped SLS is the ADR's: lit set {SRBs, Core}, TWR 1.64 on the pad.
+	// The shipped SLS is the ADR's: lit set {SRBs, Core}, TWR 1.56 on the pad (ADR 0070: core at its 4 x 1.86 MN sea-level thrust; was 1.64 with the core at 9.29 MN).
 	l := Loadouts["SLS-Block1"]
 	if got := LitStages(l.Stages); len(got) != 2 {
 		t.Errorf("SLS lit set = %v, want 2 stages", got)
 	}
-	near(t, "SLS pad TWR", StackStats(l.Stages).LiftoffTWR, 1.64, 0.01)
+	near(t, "SLS pad TWR", StackStats(l.Stages).LiftoffTWR, 1.5583, 0.001)
 }
 
 // ADR 0058 decision 1: a second mark directly above a mark is dropped with a
@@ -184,18 +184,18 @@ func TestDropDoubleMarks(t *testing.T) {
 // 94-99) is the lit set's sum, and gives the same TWR as the VAB's LiftoffTWR.
 func TestMarkedSLSLiftoffThrustAgreesWithStats(t *testing.T) {
 	c := NewFromLoadout("SLS-Block1")
-	near(t, "c.Thrust", c.Thrust, 41.29e6, 1)
+	near(t, "c.Thrust", c.Thrust, 39.44e6, 1)
 	got := c.Thrust / (c.TotalMass() * g0)
 	near(t, "canLiftOff-basis TWR", got, StackStats(c.Stages).LiftoffTWR, 1e-9)
-	near(t, "TWR vs ADR 1.64", got, 1.64, 0.01)
+	near(t, "TWR (ADR 0070 pad thrust)", got, 1.5583, 0.001)
 }
 
-// Loadout.Thrust/Isp/Fuel read the lit set, so a marked SLS is 41.29 MN /
-// 295 s / SRB + core fuel, and an empty loadout reads zero.
+// Loadout.Thrust/Isp/Fuel read the lit set, so a marked SLS is 39.44 MN /
+// 258.5 s / SRB + core fuel, and an empty loadout reads zero.
 func TestLoadoutReadsTheLitSet(t *testing.T) {
 	l := Loadouts["SLS-Block1"]
-	near(t, "Thrust", l.Thrust(), 41.29e6, 1)
-	near(t, "Isp", l.Isp(), 295.02, 0.01)
+	near(t, "Thrust", l.Thrust(), 39.44e6, 1)
+	near(t, "Isp", l.Isp(), 258.52, 0.01)
 	near(t, "Fuel", l.Fuel(), 1_270_000+979_452, 1e-6)
 	if th, isp := LitEngine(nil); th != 0 || isp != 0 {
 		t.Errorf("LitEngine(nil) = %g, %g, want 0, 0", th, isp)
@@ -221,4 +221,19 @@ func TestRasterCoreOutlastsItsSolids(t *testing.T) {
 	near(t, "core dry kg", st[1].DryMass, 3000, 0)
 	// Kern-orbit budget: hand-worked 2,075.2 + 744.0 + 1,714.0 = 4,533 (4,530 serial before).
 	near(t, "Raster-LS dv", StackStats(st).TotalDV, 4533, 2)
+}
+
+// ADR 0064 guard 5 (decisions 4 and 9): the Falcon Heavy's phases with all 27
+// engines at 100%: pair 5,590, core 0 (it empties with the pair), S2 11,357.
+func TestFalconHeavyStackStats(t *testing.T) {
+	l := Loadouts["Falcon-Heavy"]
+	if len(l.Stages) != 3 || l.Stages[0].Name != "Side Boosters" || l.Stages[1].Name != "F9-S1" || l.Stages[2].Name != "F9-S2" {
+		t.Fatalf("Falcon-Heavy stages = %+v, want [Side Boosters F9-S1 F9-S2]", l.Stages)
+	}
+	vs := StackStats(l.Stages)
+	near(t, "pair Δv", vs.StageDV[0], 5590, 1)
+	near(t, "core Δv", vs.StageDV[1], 0, 1)
+	near(t, "S2 Δv", vs.StageDV[2], 11357, 1)
+	near(t, "Σ Δv", vs.TotalDV, 16946, 2)
+	near(t, "TWR", vs.LiftoffTWR, 1.63, 0.005)
 }

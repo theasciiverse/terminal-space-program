@@ -3,9 +3,11 @@ package save_test
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/jasonfen/terminal-space-program/internal/save"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
@@ -125,11 +127,11 @@ func TestEveryFixtureStillLoads(t *testing.T) {
 	}
 }
 
-// The writer stamps 20, so a v19 reader (accepts [1,19]) refuses the file;
+// The writer stamps 25, so a v24 reader (accepts [1,24]) refuses the file;
 // a version past ours is refused here for the same reason.
-func TestWriterStampsV20AndNewerIsRefused(t *testing.T) {
-	if save.SchemaVersion != 20 {
-		t.Fatalf("SchemaVersion = %d, want 20", save.SchemaVersion)
+func TestWriterStampsV25AndNewerIsRefused(t *testing.T) {
+	if save.SchemaVersion != 25 {
+		t.Fatalf("SchemaVersion = %d, want 25", save.SchemaVersion)
 	}
 	w, _ := slsSaveWorld(t)
 	path := filepath.Join(t.TempDir(), "save.json")
@@ -141,14 +143,14 @@ func TestWriterStampsV20AndNewerIsRefused(t *testing.T) {
 	if err := json.Unmarshal(raw, &f); err != nil {
 		t.Fatal(err)
 	}
-	if f.Version != 20 {
-		t.Errorf("written version = %d, want 20", f.Version)
+	if f.Version != 25 {
+		t.Errorf("written version = %d, want 25", f.Version)
 	}
-	f.Version = 21
+	f.Version = 26
 	raw, _ = json.Marshal(f)
 	_ = os.WriteFile(path, raw, 0o644)
 	if _, err := save.Load(path); !errors.Is(err, save.ErrSchemaMismatch) {
-		t.Errorf("v21 load = %v, want ErrSchemaMismatch", err)
+		t.Errorf("v26 load = %v, want ErrSchemaMismatch", err)
 	}
 }
 
@@ -168,5 +170,105 @@ func TestTransferWireKeepsBoosterMark(t *testing.T) {
 	}
 	if !got.Stages[0].LitWithAbove || got.BoosterThrottle == nil || *got.BoosterThrottle != 0 {
 		t.Errorf("transfer lost the booster state: mark=%v throttle=%v", got.Stages[0].LitWithAbove, got.BoosterThrottle)
+	}
+}
+
+// R9: a burn planned on the SuperDracos (N's plan, then a hold key) and saved
+// mid-burn reloads on the SuperDracos and still delivers its full dv. The node
+// carries no AdvisoryKey, so only the saved Engine can say which engine.
+func TestSuperDracoBurnSavedMidBurnKeepsItsEngine(t *testing.T) {
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := w.SpawnCraft(sim.SpawnSpec{LoadoutID: "Dragon", ParentBodyID: "earth", AltitudeM: 200e3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, x := range w.Crafts {
+		if x == c {
+			w.SetActiveCraftIdx(i)
+		}
+	}
+	c.Stages = c.Stages[len(c.Stages)-1:]
+	c.SyncFields()
+	c.Crewed, c.Controllable = true, true
+	const dv = 159.0
+	isp := c.Stages[c.LitStage()].SuperIsp
+	m0 := c.TotalMass()
+	c.OnLandingBrake(func() {
+		w.PlanNode(sim.ManeuverNode{TriggerTime: w.Clock.SimTime.Add(30 * time.Second), Mode: spacecraft.BurnPrograde, DV: dv, Duration: c.BurnTimeForDV(dv), PrimaryID: c.Primary.ID})
+	})
+	for i := 0; i < 20*60 && c.ActiveBurn == nil; i++ {
+		w.Tick()
+	}
+	if c.ActiveBurn == nil {
+		t.Fatal("the node never fired")
+	}
+	for i := 0; i < 20; i++ { // a second into the burn
+		w.Tick()
+	}
+	w = saveLoad(t, w)
+	c = w.ActiveCraft()
+	if c.ActiveBurn == nil {
+		t.Fatal("the burn did not survive the save")
+	}
+	for i := 0; i < 20*60 && c.ActiveBurn != nil; i++ {
+		w.Tick()
+	}
+	want := m0 * (1 - math.Exp(-dv/(isp*9.80665)))
+	if got := m0 - c.TotalMass(); got < 0.9*want || got > 1.1*want {
+		t.Errorf("burn used %.1f kg across the reload, want %.1f kg on the SuperDracos (Isp %.0f)", got, want, isp)
+	}
+}
+
+// #1012: the burn's engine is not on the wire, so the loader puts N's own nodes
+// (deorbit, entry, correction) back on the SuperDracos; a node with no advisory key
+// stays on the main engine (a Dragon's hold-key burn is the pilot's choice).
+func TestSaveLoadPutsNsAdvisoryNodesOnTheSuperDracos(t *testing.T) {
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := w.SpawnCraft(sim.SpawnSpec{LoadoutID: "Dragon", ParentBodyID: "earth", AltitudeM: 200e3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, x := range w.Crafts {
+		if x == c {
+			w.SetActiveCraftIdx(i)
+		}
+	}
+	c.Stages = c.Stages[len(c.Stages)-1:]
+	c.SyncFields()
+	c.Crewed, c.Controllable = true, true
+	if !c.HasSuperDraco() {
+		t.Fatal("setup: the Dragon has no SuperDracos")
+	}
+	keys := []string{sim.AdvisoryKeyDeorbit, sim.AdvisoryKeyEntry, sim.AdvisoryKeyCorrection, ""}
+	for i, k := range keys {
+		w.PlanNode(sim.ManeuverNode{TriggerTime: w.Clock.SimTime.Add(time.Duration(i+1) * time.Hour), Mode: spacecraft.BurnPrograde, DV: 10, Duration: c.BurnTimeForDV(10), PrimaryID: c.Primary.ID, AdvisoryKey: k})
+	}
+	if len(c.Nodes) != len(keys) {
+		t.Fatalf("setup: %d nodes planted, want %d", len(c.Nodes), len(keys))
+	}
+	for _, n := range c.Nodes {
+		if n.Engine != spacecraft.EngineMain {
+			t.Fatalf("setup: node %q planned on engine %v, want the main engine so the loader has work to do", n.AdvisoryKey, n.Engine)
+		}
+	}
+	w = saveLoad(t, w)
+	c = w.ActiveCraft()
+	if len(c.Nodes) != len(keys) {
+		t.Fatalf("%d nodes after load, want %d", len(c.Nodes), len(keys))
+	}
+	for _, n := range c.Nodes {
+		want := spacecraft.EngineSuperDraco
+		if n.AdvisoryKey == "" {
+			want = spacecraft.EngineMain
+		}
+		if n.Engine != want {
+			t.Errorf("node %q on engine %v after load, want %v", n.AdvisoryKey, n.Engine, want)
+		}
 	}
 }

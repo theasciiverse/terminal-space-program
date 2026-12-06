@@ -10,6 +10,7 @@ import (
 	"github.com/jasonfen/terminal-space-program/internal/render"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
 	"github.com/jasonfen/terminal-space-program/internal/tui/readout"
+	"github.com/jasonfen/terminal-space-program/internal/tui/widgets"
 )
 
 // navball_panel.go — the framed, KSP-style navball overlay for the
@@ -451,8 +452,8 @@ func overlayStyledBlock(base []string, block string, atRow, atCol, baseCols int)
 // navballPanelMarkers is a thin pass-through kept here so the panel's
 // data dependency on sim is colocated with its rendering. It exists
 // to make the Render() call site read as panel-scoped.
-func navballPanelDisk(g navballGeom, w *sim.World, subLat, subLon float64) string {
-	return render.NavballString(g.diskCols, g.diskRows, subLat, subLon, w.NavballMarkers())
+func navballPanelDisk(g navballGeom, w *sim.World, subLat, subLon float64, look widgets.Look) string {
+	return render.NavballStringBlocks(g.diskCols, g.diskRows, subLat, subLon, w.NavballMarkers(), widgets.SolidBlock(look))
 }
 
 // navballReadoutLabel is the measured nose line shown beside "⊕ PRO"
@@ -478,4 +479,18 @@ func navballReadoutLabel(w *sim.World) string {
 		return ""
 	}
 	return fmt.Sprintf("pitch %+d°  hdg %s", int(math.Round(pitch)), readout.Heading(hdg))
+}
+
+// navballNoseLine is navballReadoutLabel with the pitch term in the Alert
+// colour when the nose is outside the contact tolerance (sim.NoseOutsideContactTol,
+// inside 100 m). Colour only: the row has no room for words. Not in the PORT
+// reading, whose pitch is the lean across the port face.
+func (v *OrbitView) navballNoseLine(w *sim.World) string {
+	line := navballReadoutLabel(w)
+	c := w.ActiveCraft()
+	i := strings.Index(line, "  hdg")
+	if c == nil || i < 0 || !sim.NoseOutsideContactTol(c) {
+		return line
+	}
+	return v.theme.Alert.Render(line[:i]) + line[i:]
 }

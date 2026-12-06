@@ -2,10 +2,13 @@ package tui
 
 import (
 	"math"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/jasonfen/terminal-space-program/internal/settings"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
@@ -829,5 +832,174 @@ func TestArrowsTurnTheInertialHoldNotTheTrims(t *testing.T) {
 	a.Update(tea.KeyMsg{Type: tea.KeyRight})
 	if a.world.ActiveCraft().PitchTrim == 0 {
 		t.Error("→ under Prograde no longer trims")
+	}
+}
+
+// The F3 card (ADR 0066 decision 6): F3 opens it over the map, a letter flips
+// its row and writes settings.json, it swallows other flight keys (t does not
+// open the target menu under it), esc closes, and the choice survives a reload.
+func TestSurfaceMarksCardFlipsPersistsAndSwallows(t *testing.T) {
+	a, err := New(nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	press := func(r rune) { a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}}) }
+	a.Update(tea.KeyMsg{Type: tea.KeyF3})
+	if !a.marksCardOpen {
+		t.Fatal("F3 did not open the marks card")
+	}
+	press('t')
+	if a.targetMenuOpen {
+		t.Error("t opened the target menu under the marks card")
+	}
+	press('f')
+	if a.orbitView.Settings().ChipEnabled(settings.ChipMarksFlags) {
+		t.Error("f left flags on")
+	}
+	if reloaded, _ := settings.Load(); reloaded.ChipEnabled(settings.ChipMarksFlags) {
+		t.Error("flags off was not persisted")
+	}
+	if !a.orbitView.Settings().ChipEnabled(settings.ChipMarksWrecks) {
+		t.Error("f also switched wrecks off")
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if a.marksCardOpen {
+		t.Error("esc left the card open")
+	}
+}
+
+// Review-2 L8: the ground-update flash names the vessel only when it is not
+// the active one (the active vessel's text is P20's unchanged).
+func TestLandingFlashUpdateNamesABackgroundVessel(t *testing.T) {
+	for _, tc := range []struct {
+		bg   bool
+		want string
+	}{
+		{false, "⚑ update: site moved 2.500 km"},
+		{true, "⚑ update: Eagle site moved 2.500 km"},
+	} {
+		if got := landingFlash(sim.LandingEvent{CraftName: "Eagle", Update: true, Background: tc.bg, DistanceM: 2500}); got != tc.want {
+			t.Errorf("Background=%v: %q, want %q", tc.bg, got, tc.want)
+		}
+	}
+}
+
+// R4 (batch review 2026-11-13): Falcon Heavy's two booster landings arrive a
+// tick apart. The second flash joins the live first instead of replacing it,
+// and a long join drops the oldest text rather than overflow the footer.
+func TestLandingFlashesInConsecutiveTicksBothStayReadable(t *testing.T) {
+	a, err := New(nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.width = 140
+	a.world.PendingLandingEvents = []sim.LandingEvent{{CraftName: "booster1", SiteName: "LZ-1", DistanceM: 2}}
+	tickAt(a, time.Now())
+	a.world.PendingLandingEvents = []sim.LandingEvent{{CraftName: "booster2", SiteName: "LZ-2", DistanceM: 3}}
+	tickAt(a, time.Now())
+	for _, want := range []string{"booster1 landed", "booster2 landed"} {
+		if !strings.Contains(a.statusMsg, want) {
+			t.Errorf("statusMsg = %q, want it to hold %q", a.statusMsg, want)
+		}
+	}
+	// the equal case: a join of exactly the width left keeps both, one cell more drops the oldest
+	a.statusMsg = ""
+	a.flashJoin(strings.Repeat("a", 65))
+	a.flashJoin(strings.Repeat("b", 66)) // 65 + 3 + 66 = 134 = width - 6
+	if !strings.Contains(a.statusMsg, "a") || !strings.Contains(a.statusMsg, "b") {
+		t.Errorf("a join that exactly fits lost a half: %q", a.statusMsg)
+	}
+	a.statusMsg = ""
+	a.flashJoin(strings.Repeat("a", 65))
+	a.flashJoin(strings.Repeat("b", 67))
+	if got := lipgloss.Width(a.statusMsg); got > a.width-6 || strings.Contains(a.statusMsg, "a") {
+		t.Errorf("overflow kept %q (%d wide), want only the newest within %d", a.statusMsg, got, a.width-6)
+	}
+}
+
+// F8 (ADR 0072 slice 1) flips the player's Look: the map canvas follows, a
+// flash names the look, and the choice lands in settings.json. A guest's F8
+// flips only their own seat and never writes the host's file, and does not
+// touch another seat's look.
+func TestF8FlipsLookNamesItAndSavesForLocalPlayer(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.orbitView.Settings().LookMode() != settings.LookDots {
+		t.Fatal("a fresh player does not start on dots")
+	}
+	for _, step := range []struct {
+		look  settings.Look
+		flash string
+	}{{settings.LookSolidCoarse, "look: solid, coarse"}, {settings.LookSolidFine, "look: solid, fine"}} {
+		a.Update(tea.KeyMsg{Type: tea.KeyF8})
+		if got := a.orbitView.Settings().LookMode(); got != step.look {
+			t.Fatalf("after F8 look = %q, want %q", got, step.look)
+		}
+		if a.statusMsg != step.flash {
+			t.Errorf("flash = %q, want %q", a.statusMsg, step.flash)
+		}
+		if saved, _ := settings.Load(); saved.LookMode() != step.look {
+			t.Errorf("settings.json look = %q, want %q", saved.LookMode(), step.look)
+		}
+	}
+	if other.orbitView.Settings().LookMode() != settings.LookDots {
+		t.Error("another seat's look moved with this seat's F8")
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyF8})
+	if a.orbitView.Settings().LookMode() != settings.LookDots || a.statusMsg != "look: dots" {
+		t.Errorf("second F8: look %q flash %q, want dots", a.orbitView.Settings().LookMode(), a.statusMsg)
+	}
+}
+
+func TestF8InAGuestSessionNeverWritesTheHostsSettings(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.guestSave = func(*sim.World) error { return nil }
+	a.Update(tea.KeyMsg{Type: tea.KeyF8})
+	if a.orbitView.Settings().LookMode() != settings.LookSolidCoarse {
+		t.Fatal("the guest's own look did not flip")
+	}
+	if _, err := os.Stat(settings.Path()); !os.IsNotExist(err) {
+		t.Errorf("a guest's F8 wrote the host's settings.json (stat err %v)", err)
+	}
+}
+
+// A guest's F8 hands the new look to their roster sink (ADR 0072 decision 6);
+// a failed save is named in the flash, and the sink is never asked for the
+// host's file.
+func TestF8InAGuestSessionSavesToTheRosterSink(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.guestSave = func(*sim.World) error { return nil }
+	var got []settings.Look
+	fail := false
+	a.SetGuestLook(settings.LookDots, func(l settings.Look) error {
+		got = append(got, l)
+		if fail {
+			return os.ErrPermission
+		}
+		return nil
+	})
+	a.Update(tea.KeyMsg{Type: tea.KeyF8})
+	if len(got) != 1 || got[0] != settings.LookSolidCoarse {
+		t.Fatalf("sink got %v, want [solid-coarse]", got)
+	}
+	fail = true
+	a.Update(tea.KeyMsg{Type: tea.KeyF8})
+	if a.statusMsg != "look not saved on the roster" {
+		t.Errorf("flash after failed save = %q", a.statusMsg)
 	}
 }

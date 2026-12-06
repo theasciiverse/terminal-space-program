@@ -40,6 +40,7 @@ type StageModule struct {
 	// dry / fuel / thrust / isp / bc are the stage's physical
 	// numbers (kg, kg, N, s, m²/kg) — same units as stageWithBC.
 	dry, fuel, thrust, isp, bc float64
+	thrustVac, ispSL, ispVac   float64 // ADR 0070
 	// launchSpriteRowsPx is the per-stage height (in braille
 	// sub-pixels) of this stage's ViewLaunch silhouette. Rendered
 	// as a `launchSpriteWidthPx × launchSpriteRowsPx` filled
@@ -87,6 +88,9 @@ type StageModule struct {
 	// and capsule (the standalone re-entry test vehicle). Disjoint from
 	// canSoftLand — a capsule has no engine landing route, only the chute.
 	hasParachute bool
+	// landingThrottle (ADR 0069 decision 10) populates Stage.LandingThrottle.
+	landingThrottle       float64
+	superThrust, superIsp float64
 	// commandSource / antenna (v0.23 / ADR 0027): comms part attributes,
 	// carried onto the built Stage by BuildStage so a configurator-picked
 	// part contributes its connectivity role to a custom stack, exactly as
@@ -100,6 +104,9 @@ type StageModule struct {
 	// cargoKg / cargoHold (ADR 0057 5.1-5.2) ride to the Stage via BuildStage.
 	cargoKg   float64
 	cargoHold bool
+	// navSigma* ride to the Stage (ADR 0067 decision 3).
+	navSigmaAlongM, navSigmaAcrossM float64
+	rcsThrustN, monopropKg          float64 // published RCS figures (0: the dry-mass scaling)
 	// VabSeed (v0.25 / ADR 0032 §6) is the part's optional crack-open seed
 	// — the component-ID list the VAB expands this atomic block into when the
 	// player presses enter on its stage header. Carried through from
@@ -208,6 +215,7 @@ func buildStageCatalog() map[string]StageModule {
 // here — it is derived from dry mass at BuildStage time (the catalog
 // convention, via DefaultRCSLoadout), exactly as before the migration.
 func (p Part) toStageModule() StageModule {
+	tv, sl, vac, isp := p.engine()
 	return StageModule{
 		ID:                  p.ID,
 		Name:                p.Name,
@@ -218,7 +226,10 @@ func (p Part) toStageModule() StageModule {
 		dry:                 p.DryMassKg,
 		fuel:                p.FuelMassKg,
 		thrust:              p.ThrustN,
-		isp:                 p.IspS,
+		isp:                 isp,
+		thrustVac:           tv,
+		ispSL:               sl,
+		ispVac:              vac,
 		bc:                  p.BallisticCoefficient,
 		launchSpriteRowsPx:  p.LaunchSpriteRowsPx,
 		launchSpriteWidthPx: p.LaunchSpriteWidthPx,
@@ -228,6 +239,9 @@ func (p Part) toStageModule() StageModule {
 		launchSpriteHasLegs: p.LaunchSpriteHasLegs,
 		canSoftLand:         p.CanSoftLand,
 		hasParachute:        p.HasParachute,
+		landingThrottle:     p.LandingThrottle,
+		superThrust:         p.SuperThrustN,
+		superIsp:            p.SuperIspS,
 		commandSource:       p.CommandSource,
 		antennaKind:         antennaKindOf(p),
 		antennaRangeM:       antennaRangeOf(p),
@@ -235,7 +249,19 @@ func (p Part) toStageModule() StageModule {
 		ports:               topPorts(p.Ports),
 		cargoKg:             p.CargoKg,
 		cargoHold:           p.CargoHold,
+		navSigmaAlongM:      navSigmaOf(p, 0),
+		navSigmaAcrossM:     navSigmaOf(p, 1),
+		rcsThrustN:          p.RCSThrustN,
+		monopropKg:          p.MonopropMassKg,
 	}
+}
+
+// navSigmaOf is the i-th entry of the part's nav_sigma_m pair, 0 when absent.
+func navSigmaOf(p Part, i int) float64 {
+	if len(p.NavSigmaM) != 2 {
+		return 0
+	}
+	return p.NavSigmaM[i]
 }
 
 // antennaKindOf / antennaRangeOf read a Part's optional antenna safely.
@@ -290,7 +316,7 @@ func BuildStage(id string) (Stage, bool) {
 	if !present {
 		return Stage{}, false
 	}
-	mp, monoCap, rcsThrust, rcsIsp := stageRCS(m.dry)
+	mp, monoCap, rcsThrust, rcsIsp := stageRCSFor(m.dry, m.rcsThrustN, m.monopropKg)
 	return Stage{
 		// LoadoutID intentionally empty — a catalog part is not from
 		// a Loadout. Glyph/Color/Name below keep jettison + HUD
@@ -304,6 +330,9 @@ func BuildStage(id string) (Stage, bool) {
 		FuelCapacity:         m.fuel,
 		Thrust:               m.thrust,
 		Isp:                  m.isp,
+		ThrustVac:            m.thrustVac,
+		IspSL:                m.ispSL,
+		IspVac:               m.ispVac,
 		MonopropMass:         mp,
 		MonopropCap:          monoCap,
 		RCSThrust:            rcsThrust,
@@ -317,12 +346,17 @@ func BuildStage(id string) (Stage, bool) {
 		LaunchSpriteHasLegs:  m.launchSpriteHasLegs,
 		CanSoftLand:          m.canSoftLand,
 		HasParachute:         m.hasParachute,
+		LandingThrottle:      m.landingThrottle,
+		SuperThrust:          m.superThrust,
+		SuperIsp:             m.superIsp,
 		CommandSource:        m.commandSource,
 		AntennaKind:          m.antennaKind,
 		AntennaRangeM:        m.antennaRangeM,
 		PartPorts:            append([]PartPort(nil), m.ports...),
 		CargoKg:              m.cargoKg,
 		CargoHold:            m.cargoHold,
+		NavSigmaAlongM:       m.navSigmaAlongM,
+		NavSigmaAcrossM:      m.navSigmaAcrossM,
 	}, true
 }
 

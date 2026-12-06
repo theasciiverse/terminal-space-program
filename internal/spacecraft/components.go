@@ -1,6 +1,9 @@
 package spacecraft
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Component is the finest catalog noun (ADR 0029 §1, the VAB cycle / Axis B
 // cycle 4) — one level below the atomic Part. A Part may declare an
@@ -47,6 +50,10 @@ type Component struct {
 	// Engine fields.
 	ThrustN float64 `json:"thrust_n,omitempty"`
 	IspS    float64 `json:"isp_s,omitempty"`
+	// IspSLS / IspVacS / ThrustAt: see Part (ADR 0070).
+	IspSLS   float64 `json:"isp_sl_s,omitempty"`
+	IspVacS  float64 `json:"isp_vac_s,omitempty"`
+	ThrustAt string  `json:"thrust_at,omitempty"`
 
 	// FuelType is shared by engine + tank: every fuelled component in a
 	// stage must agree on chemistry (ADR 0029 §3, the single-fuel-pool
@@ -77,6 +84,14 @@ type Component struct {
 	// CargoHold (ADR 0057 5.1) lets the stage that holds this component
 	// receive cargo. composePart ORs it onto the composed Part.
 	CargoHold bool `json:"cargo_hold,omitempty"`
+
+	// RCSThrustN / MonopropMassKg (ADR 0067 decision 9) are the component's
+	// published RCS figures (the LM's 890 N and its share of the 287 kg load).
+	// composePart carries the largest thrust and the summed monoprop onto the
+	// composed Part; zero adds nothing, and neither adds to dry mass (published
+	// masses are inclusive).
+	RCSThrustN     float64 `json:"rcs_thrust_n,omitempty"`
+	MonopropMassKg float64 `json:"monoprop_mass_kg,omitempty"`
 }
 
 // Component-kind constants (ADR 0029 §2). The five kinds that ship this
@@ -120,7 +135,7 @@ func ComposeStage(componentIDs []string, comps map[string]Component) (Stage, str
 		return Stage{}, err.Error()
 	}
 	st := agg.ToStage()
-	mp, monoCap, rcsThrust, rcsIsp := DefaultRCSLoadout(st.DryMass)
+	mp, monoCap, rcsThrust, rcsIsp := stageRCSFor(st.DryMass, agg.RCSThrustN, agg.MonopropMassKg)
 	st.MonopropMass, st.MonopropCap, st.RCSThrust, st.RCSIsp = mp, monoCap, rcsThrust, rcsIsp
 	return st, ""
 }
@@ -170,11 +185,13 @@ func aggregateComponents(parts map[string]Part, comps map[string]Component) (map
 func composePart(p Part, comps map[string]Component) (Part, error) {
 	out := p // preserves identity, sprite, RCS, BC; Components list retained
 	var dryMass, fuelCap, totalThrust, sumThrustOverIsp float64
+	var sumTVac, sumFlow, sumFlowSL float64 // ADR 0070: vacuum thrust, kg/s·g0 flow, SL-Isp-weighted flow
 	var fuelType, commandSource, antennaKind string
 	var antennaRange float64
 	var canSoftLand, hasParachute bool
 	var compPorts []PartPort
 	cargoHold := p.CargoHold
+	var rcsThrust, monoprop float64
 
 	setFuel := func(ft string) error {
 		if ft == "" {
@@ -198,11 +215,17 @@ func composePart(p Part, comps map[string]Component) (Part, error) {
 		dryMass += c.DryMassKg
 		compPorts = append(compPorts, c.Ports...)
 		cargoHold = cargoHold || c.CargoHold
+		rcsThrust = math.Max(rcsThrust, c.RCSThrustN)
+		monoprop += c.MonopropMassKg
 		switch c.Kind {
 		case ComponentEngine:
-			if c.ThrustN > 0 && c.IspS > 0 {
+			if tv, sl, vac, basis := engineFigures(c.ThrustN, c.IspS, c.IspSLS, c.IspVacS, c.ThrustAt); tv > 0 && basis > 0 {
 				totalThrust += c.ThrustN
-				sumThrustOverIsp += c.ThrustN / c.IspS
+				sumThrustOverIsp += c.ThrustN / basis
+				flow := tv / vac // mass flow x g0
+				sumTVac += tv
+				sumFlow += flow
+				sumFlowSL += flow * sl
 			}
 			if err := setFuel(c.FuelType); err != nil {
 				return Part{}, err
@@ -244,6 +267,10 @@ func composePart(p Part, comps map[string]Component) (Part, error) {
 	} else {
 		out.IspS = 0
 	}
+	out.ThrustVacN, out.IspSLS, out.IspVacS, out.ThrustAt = 0, 0, 0, ""
+	if sumFlow > 0 {
+		out.ThrustVacN, out.IspVacS, out.IspSLS = sumTVac, sumTVac/sumFlow, sumFlowSL/sumFlow
+	}
 	out.FuelType = fuelType
 	out.CommandSource = commandSource
 	out.CanSoftLand = canSoftLand
@@ -253,6 +280,14 @@ func composePart(p Part, comps map[string]Component) (Part, error) {
 	// component's.
 	out.Ports = append(append([]PartPort(nil), p.Ports...), compPorts...)
 	out.CargoHold = cargoHold
+	// A Part's own RCS figures win; otherwise the components' (zero keeps the
+	// dry-mass scaling).
+	if p.RCSThrustN == 0 {
+		out.RCSThrustN = rcsThrust
+	}
+	if p.MonopropMassKg == 0 {
+		out.MonopropMassKg = monoprop
+	}
 	if antennaKind != AntennaNone {
 		out.Antenna = &Antenna{Kind: antennaKind, RangeM: antennaRange}
 	} else {
@@ -260,4 +295,58 @@ func composePart(p Part, comps map[string]Component) (Part, error) {
 	}
 	applyDerivedSprite(&out)
 	return out, nil
+}
+
+// engineFigures reads one engine's published figures (ADR 0070): thrustN at
+// the condition thrustAt names ("sl" or "vac"; absent means vacuum), isp as the
+// flat fallback, and the sea-level / vacuum Isp pair. It returns the thrust in
+// vacuum, both Isps (an unstated side takes the other, or the flat isp) and the
+// Isp at the thrust's own condition. Mass flow is thrustN/(g0*basis) either way.
+func engineFigures(thrustN, isp, sl, vac float64, thrustAt string) (thrustVac, ispSL, ispVac, basis float64) {
+	if sl <= 0 {
+		sl = vac
+	}
+	if vac <= 0 {
+		vac = sl
+	}
+	if sl <= 0 {
+		sl, vac = isp, isp
+	}
+	basis = vac
+	if thrustAt == "sl" {
+		basis = sl
+	}
+	if basis <= 0 {
+		return thrustN, sl, vac, 0
+	}
+	return thrustN * vac / basis, sl, vac, basis
+}
+
+// engine is the part's engine figures: a composed part carries them from
+// composePart (ThrustVacN set), an atomic one states them in the file. isp is
+// the rated Isp, at the condition the thrust is rated at.
+func (p Part) engine() (thrustVac, ispSL, ispVac, isp float64) {
+	if p.ThrustVacN > 0 {
+		return p.ThrustVacN, p.IspSLS, p.IspVacS, p.IspS
+	}
+	if p.ThrustN <= 0 && p.IspS <= 0 && p.IspSLS <= 0 && p.IspVacS <= 0 {
+		return 0, 0, 0, 0
+	}
+	thrustVac, ispSL, ispVac, isp = engineFigures(p.ThrustN, p.IspS, p.IspSLS, p.IspVacS, p.ThrustAt)
+	if p.IspS > 0 {
+		isp = p.IspS
+	}
+	return
+}
+
+// RatedIsp is the Isp at the condition the part's thrust is rated at.
+func (p Part) RatedIsp() float64 { _, _, _, i := p.engine(); return i }
+
+// RatedIsp is the component engine's Isp at the condition its thrust is rated at.
+func (c Component) RatedIsp() float64 {
+	_, _, _, i := engineFigures(c.ThrustN, c.IspS, c.IspSLS, c.IspVacS, c.ThrustAt)
+	if c.IspS > 0 {
+		return c.IspS
+	}
+	return i
 }

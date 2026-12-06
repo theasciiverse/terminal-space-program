@@ -54,6 +54,10 @@ func (w *World) StartManualBurn() {
 	if c == nil {
 		return
 	}
+	c.OnSuperDraco(func() { w.startManualBurn(c) })
+}
+
+func (w *World) startManualBurn(c *spacecraft.Spacecraft) {
 	if !w.canCommand(c) { // ADR 0027: igniting the engine is a command, gated without a connection
 		return
 	}
@@ -63,7 +67,7 @@ func (w *World) StartManualBurn() {
 	if c.ActiveStageFuel() <= 0 || c.Thrust <= 0 {
 		return
 	}
-	if c.EngineMode != spacecraft.EngineMain {
+	if c.EngineMode == spacecraft.EngineRCS {
 		return
 	}
 	if c.EffectiveThrottle() <= 0 {
@@ -186,6 +190,12 @@ func (w *World) throttleTarget() ThrottleGroup {
 // throttle to write. Returns whether anything changed.
 func writeThrottle(c *spacecraft.Spacecraft, g ThrottleGroup, t float64) bool {
 	changed := false
+	if g != ThrottleBoosters && c.CoreAuto() {
+		c.CoreAutoOff = true // the player's input wins: the hold ends for this flight
+		if g == ThrottleAll {
+			g = ThrottleCore // the ENGINE row said `core:`, so the key writes the core; the boosters stay put
+		}
+	}
 	switch g {
 	case ThrottleBoosters:
 		if c.HasLiquidBooster() && t != c.BoosterThrottleEff() {
@@ -256,7 +266,7 @@ func (w *World) AdjustThrottleFor(g ThrottleGroup, delta float64) {
 	if c == nil {
 		return
 	}
-	base := c.Throttle
+	base := c.EffectiveThrottle() // from what the readout shows, auto hold included
 	if g == ThrottleBoosters {
 		base = c.BoosterThrottleEff()
 	}
@@ -276,6 +286,9 @@ func (w *World) SetAttitudeMode(mode spacecraft.BurnMode) {
 	}
 	if w.dockMagnetPulls(c) || w.ghostMagnetPulls(c) { // ADR 0053 decision 5: the magnet owns the nose
 		return
+	}
+	if mode != spacecraft.BurnSite { // ADR 0067 decision 5: any hold key takes the nose
+		w.DisengageLandingAutopilot(c)
 	}
 	c.AttitudeMode = mode
 	if mode == spacecraft.BurnInertial {
@@ -321,6 +334,7 @@ func (w *World) PlanNode(n ManeuverNode) {
 	if !w.canCommand(c) { // ADR 0027: committing a node is a command (covers transfer/plan commits too)
 		return
 	}
+	n.Engine = c.PlannedEngine() // R9: the engine is decided here, not when the node fires
 	c.Nodes = append(c.Nodes, n)
 	// Stamp a stable ID before the sort reorders the slice (ADR 0016) —
 	// stampNodeID is a no-op if the node already carries one.
@@ -485,6 +499,49 @@ func (w *World) resolveEventNodesFor(c *spacecraft.Spacecraft) {
 // the v0.3.1 sandbox scope per designdocs/terminal-space-program/plan.md. Porkchop-plot polish for
 // real launch windows is v0.3.2.
 func (w *World) PlanTransfer(targetIdx int) (*planner.TransferPlan, error) {
+	c := w.ActiveCraft()
+	if c == nil {
+		return w.planTransfer(targetIdx, 0)
+	}
+	had := map[uint64]bool{}
+	for _, n := range c.Nodes {
+		had[n.ID] = true
+	}
+	plan, err := w.planTransfer(targetIdx, 0)
+	if err != nil {
+		return plan, err
+	}
+	// #996: the intra-primary lead is sized from an upper-bound Δv on the lit
+	// stage alone, so a planted burn that really crosses a staging can start
+	// before now. Replan once with the lead that burn needs; the common case
+	// (the real burn fits the lit stage) plants first time, at the earliest window.
+	// Only the intra-primary branch honours the floor; the heliocentric and
+	// moon-escape branches plant at now, so a replan there returns the same plan (#1013).
+	if sys := w.System(); sys.Bodies[targetIdx].ParentID != c.Primary.ID {
+		return plan, nil
+	}
+	now := w.Clock.SimTime
+	need := 0.0
+	for _, n := range c.Nodes {
+		if !had[n.ID] && n.BurnStart().Before(now) {
+			need = math.Max(need, n.Duration.Seconds()/2)
+		}
+	}
+	if need == 0 {
+		return plan, nil
+	}
+	kept := c.Nodes[:0]
+	for _, n := range c.Nodes {
+		if had[n.ID] {
+			kept = append(kept, n)
+		}
+	}
+	c.Nodes = kept
+	return w.planTransfer(targetIdx, need)
+}
+
+// planTransfer is PlanTransfer with a floor (seconds) on the intra-primary lead.
+func (w *World) planTransfer(targetIdx int, leadFloor float64) (*planner.TransferPlan, error) {
 	sys := w.System()
 	if targetIdx <= 0 || targetIdx >= len(sys.Bodies) {
 		return nil, errInvalidTransferTarget
@@ -534,7 +591,7 @@ func (w *World) PlanTransfer(targetIdx int) (*planner.TransferPlan, error) {
 		// stays ≥ now for the inclined LEO→Luna case.
 		dvDepEstimate := estimateIntraPrimaryDepDv(muShared, rPark, rArrival) +
 			intraPlaneChangeAllowance(w, c, target, muShared, rPark)
-		minLead := c.BurnTimeForDV(dvDepEstimate).Seconds() / 2
+		minLead := math.Max(leadFloor, c.BurnTimeLitStage(dvDepEstimate).Seconds()/2)
 		// Analytic Hohmann seed — its phasing (Departure.OffsetTime,
 		// TransferDt) seeds the fused Lambert, and it is the graceful
 		// fallback if the fused solve is degenerate.
@@ -2988,6 +3045,7 @@ func (w *World) DeleteNode(idx int) *ActiveBurn {
 		return nil
 	}
 	c.Nodes = append(c.Nodes[:idx], c.Nodes[idx+1:]...)
+	w.recordRowFor(c, fmt.Sprintf("node deleted: %d, %d left", idx+1, len(c.Nodes)))
 	if len(c.Nodes) == 0 {
 		return w.stopFiringBurn(c)
 	}
@@ -3013,6 +3071,7 @@ func (w *World) executeDueNodes() {
 			continue
 		}
 		w.executeDueNodesFor(c)
+		w.tickLandingAutopilot(c) // ADR 0067: every vessel, active or not
 	}
 }
 
@@ -3257,6 +3316,7 @@ func (w *World) executeDueNodesFor(c *spacecraft.Spacecraft) {
 				EndTime:          n.BurnEnd(),
 				PrimaryID:        n.PrimaryID,
 				Throttle:         n.EffectiveThrottle(),
+				Engine:           n.Engine,
 				TargetCraftID:    n.TargetCraftID,
 				TargetGhostOwner: n.TargetGhostOwner, // v0.28 S4: carry the ghost ref onto the running burn
 				PlaneChangeRad:   n.PlaneChangeRad,
@@ -3264,7 +3324,14 @@ func (w *World) executeDueNodesFor(c *spacecraft.Spacecraft) {
 				PlannedDV:        n.DV,
 				NodeIndex:        idx,
 			}
-			w.recordRowFor(c, fmt.Sprintf("burn start: node %d, Δv %s", idx+1, recorder.Grouped(n.DV)))
+			startRow := "burn start: node %d, Δv %s"
+			switch n.AdvisoryKey {
+			case AdvisoryKeyEntry:
+				startRow = "entry burn start: node %d, Δv %s"
+			case AdvisoryKeyCorrection:
+				startRow = "correction burn start: node %d, Δv %s"
+			}
+			w.recordRowFor(c, fmt.Sprintf(startRow, idx+1, recorder.Grouped(n.DV)))
 			// ADR 0048 / decision 4: burn state was otherwise invisible — a
 			// node fired and finished in total silence. Appended, not
 			// assigned (review finding 1): executeDueNodes walks every
@@ -3498,7 +3565,7 @@ func (w *World) nodeLeadActive(c *spacecraft.Spacecraft) (orbital.Vec3, bool) {
 			return orbital.Vec3{}, false
 		}
 	}
-	dir := c.BurnDirectionForBurn(n.Mode, rT, vT, n.PlaneChangeRad, n.BurnDirUnit)
+	dir := c.BurnDirectionPlantedAtt(n.Mode, rT, vT, orbital.Vec3{}, n.PlaneChangeRad, n.BurnDirUnit) // no trims: the burn flies untrimmed (#1037)
 	if spacecraft.HoldsInertialDirection(n.Mode) {
 		dir = w.heldIgnitionDir(c, n)
 	}
@@ -3532,12 +3599,25 @@ func (w *World) NodeInertialPosition(n ManeuverNode) orbital.Vec3 {
 	if w.ActiveCraft() == nil {
 		return orbital.Vec3{}
 	}
+	r, primary := w.NodePrimaryRelativePosition(n)
+	return w.BodyPosition(primary).Add(r)
+}
+
+// NodePrimaryRelativePosition is the burn point relative to the body that
+// owns it at trigger time, plus that body. Constant while the orbit is
+// Keplerian, so a cache can hold it and add the body's live position at
+// draw time (#911). Zero values when there is no active craft.
+func (w *World) NodePrimaryRelativePosition(n ManeuverNode) (orbital.Vec3, bodies.CelestialBody) {
+	c := w.ActiveCraft()
+	if c == nil {
+		return orbital.Vec3{}, bodies.CelestialBody{}
+	}
 	dt := n.TriggerTime.Sub(w.Clock.SimTime).Seconds()
 	if dt <= 0 {
-		return w.CraftInertial()
+		return c.State.R, c.Primary
 	}
 	state, primary := w.propagateCraftWithPrimary(dt)
-	return w.BodyPosition(primary).Add(state.R)
+	return state.R, primary
 }
 
 // PostBurnState returns the craft's primary-relative state vector

@@ -8,13 +8,17 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jasonfen/terminal-space-program/internal/bodies"
 	"github.com/jasonfen/terminal-space-program/internal/orbital"
 	"github.com/jasonfen/terminal-space-program/internal/physics"
 	"github.com/jasonfen/terminal-space-program/internal/render"
+	"github.com/jasonfen/terminal-space-program/internal/settings"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
+	"github.com/jasonfen/terminal-space-program/internal/tui/widgets"
+	"github.com/jasonfen/terminal-space-program/internal/version"
 )
 
 // launchThemeForTest returns a minimal Theme with non-nil styles that
@@ -255,7 +259,13 @@ func TestLaunchViewAutoScale(t *testing.T) {
 // LaunchView.Render produces a non-empty frame whose title names the
 // LAUNCH view and the active craft. Footer carries the ViewLaunch-
 // specific key hints (+/- zoom, v cycle).
+//
+// The version is pinned: the wordmark carries version.Version, and a build
+// that stamps a release version via ldflags (nixpkgs does, tests included)
+// lengthens the title enough at 120 cols to truncate the craft name.
 func TestLaunchViewRenderTitle(t *testing.T) {
+	defer func(v string) { version.Version = v }(version.Version)
+	version.Version = "dev"
 	th := launchThemeForTest()
 	v := NewLaunchView(th, NewOrbitView(th))
 	v.Resize(120, 40)
@@ -869,6 +879,39 @@ func TestChaseHAxisLatchesThroughSpeedFloorAtTouchdown(t *testing.T) {
 	}
 }
 
+// TestChaseHAxisLatchStaysLevelAsTheBodyTurns (2026-11-03): an LM landed
+// in the session keeps its touchdown latch while parked, but the Moon turns
+// it with the surface. Warping 2 h turned the latched axis ~0.7° out of
+// level, and the ground circle (which assumes a level axis) drew ~130 m
+// below the LM. The latch must stay perpendicular to the current local up.
+func TestChaseHAxisLatchStaysLevelAsTheBodyTurns(t *testing.T) {
+	c, moon, camFromBody, localUp := touchdownFlareCraft(t, 5.0)
+	v := NewLaunchView(launchThemeForTest(), NewOrbitView(launchThemeForTest()))
+	latched := v.chaseHAxis(c, moon, camFromBody, localUp)
+
+	// Landed, parked, and turned 1° with the surface (about the axis the
+	// latch lies along would leave it level, so turn about local up × it).
+	c.Landed = true
+	turn := localUp.Cross(latched)
+	turn = turn.Scale(1 / turn.Norm())
+	ang := 1.0 * math.Pi / 180
+	r := camFromBody.Scale(math.Cos(ang)).Add(turn.Cross(camFromBody).Scale(math.Sin(ang)))
+	c.State.R = r
+	c.State.V = physics.AtmosphereOmega(moon).Cross(r)
+	up := r.Scale(1 / r.Norm())
+
+	axis := v.chaseHAxis(c, moon, r, up)
+	if d := math.Abs(axis.Dot(up)); d > 1e-9 {
+		t.Errorf("latched axis is %.4f° out of level after a 1° turn, want level", math.Asin(d)*180/math.Pi)
+	}
+	if n := axis.Norm(); math.Abs(n-1) > 1e-9 {
+		t.Errorf("latched axis has length %.6f, want 1", n)
+	}
+	if d := axis.Dot(latched); d < 0.999 {
+		t.Errorf("latched axis swung away from the touchdown heading: dot %.4f", d)
+	}
+}
+
 // TestChaseHAxisDoesNotFlipOnSignReversalOvershoot — issue #380 review
 // finding: a braking overshoot that carries horizontal velocity through
 // zero to the opposite sign, while staying inside the
@@ -1297,6 +1340,29 @@ func TestLaunchViewOrbitRendersAsLine(t *testing.T) {
 	}
 }
 
+// Jason 2026-11-11: while the descent forecast is on screen the orbit is the
+// lesser line, so it drops to the faint dotted backdrop style; climbing or in
+// orbit (TestLaunchViewOrbitRendersAsLine) it stays bright yellow.
+func TestLaunchViewOrbitFaintWhileDescending(t *testing.T) {
+	w, c := spawnSaturnVOnPad(t)
+	mu := c.Primary.GravitationalParameter()
+	r := c.Primary.RadiusMeters() + 200_000.0
+	c.Landed = false
+	c.State.R = orbital.Vec3{X: r}
+	c.State.V = orbital.Vec3{X: -150, Y: 0.97 * math.Sqrt(mu/r)}
+	if dc, ok := sim.DescentCorridorFor(c, sim.DescentPredictHorizon); !ok || len(dc.Impact.GroundPath) < 2 {
+		t.Fatalf("setup: not a descent with a forecast (ok=%v, %d points)", ok, len(dc.Impact.GroundPath))
+	}
+	v := NewLaunchView(launchThemeForTest(), nil)
+	v.Render(w, 120, 40)
+	if cells := v.canvas.CountColor(render.ColorCurrentOrbit); cells > 4 {
+		t.Errorf("orbit still bright yellow on %d cells while descending; want the faint backdrop style", cells)
+	}
+	if v.canvas.CountColor(render.ColorDim) == 0 {
+		t.Error("no faint ink at all: the orbit was dropped instead of dimmed")
+	}
+}
+
 // TestLaunchViewRendersDescentWithNilHud (ADR 0051 slice 1 fix-up): a
 // bare test fixture with no OrbitView (NewLaunchView(th, nil), the same
 // nil hudSource pattern the tests above use to isolate the canvas) must
@@ -1389,4 +1455,94 @@ func chaseHorizontalAxis(c *spacecraft.Spacecraft, body bodies.CelestialBody, ca
 		return axis
 	}
 	return chaseSurfaceEastAxis(body, camFromBody)
+}
+
+// shipV renders the V view with the aimed site of the given kind and the
+// vessel altM straight above it, in forced truecolor (an unforced colour
+// assertion is vacuous). It returns the raw frame and the canvas's bottom-row
+// ground background.
+func shipV(t *testing.T, kind sim.SiteKind, altM float64) (frame string, ground lipgloss.Color) {
+	t.Helper()
+	forceTrueColor(t)
+	w := moonSiteDescentWorld(t, false)
+	w.Sites[0].Kind = kind
+	st, ok := w.ProximityState()
+	if !ok {
+		t.Fatal("no proximity state on a site")
+	}
+	c := w.ActiveCraft()
+	up := st.TargetWorld.Sub(w.BodyPosition(c.Primary)).Unit()
+	c.State.R = up.Scale(c.Primary.RadiusMeters() + altM)
+	c.State.V = orbital.Vec3{}
+	v := NewLaunchView(launchThemeForTest(), NewOrbitView(launchThemeForTest()))
+	frame = v.Render(w, DesignWidth, DesignHeight)
+	return frame, v.canvas.CellBackground(v.canvas.Cols()/2, v.canvas.Rows()-1)
+}
+
+// #1034: coming down onto a drone ship the V view's ground is the ocean and
+// the ship is a ▄⚑▄ deck; a land LZ, or a ship still far off (a climb whose LZ
+// is a ship downrange), keeps the land look.
+func TestLaunchViewShipSeaAndDeckNearTheShip(t *testing.T) {
+	sea := darkenHex(string(render.ColorEarthOcean), groundTintDarkenFrac)
+	frame, ground := shipV(t, sim.SitePoint, 3000)
+	if ground != sea {
+		t.Errorf("near a ship: ground bg = %q, want ocean %q", ground, sea)
+	}
+	if !strings.Contains(ansi.Strip(frame), "▄⚑▄") {
+		t.Errorf("near a ship: no ▄⚑▄ deck in the frame")
+	}
+	for name, c := range map[string]struct {
+		kind sim.SiteKind
+		alt  float64
+	}{"land LZ near": {sim.SiteFlag, 3000}, "ship far": {sim.SitePoint, 100000}} {
+		frame, ground := shipV(t, c.kind, c.alt)
+		if ground == sea {
+			t.Errorf("%s: ground is ocean", name)
+		}
+		if strings.Contains(ansi.Strip(frame), "▄⚑▄") {
+			t.Errorf("%s: deck drawn", name)
+		}
+	}
+}
+
+// The near distance is the flag-reveal range, the boundary included.
+func TestShipSeaNearBoundary(t *testing.T) {
+	for _, c := range []struct {
+		onShip bool
+		rng    float64
+		want   bool
+	}{
+		{true, sim.SiteRevealRangeM, true},
+		{true, sim.SiteRevealRangeM + 1, false},
+		{false, 0, false},
+	} {
+		if got := shipSeaNear(c.onShip, c.rng); got != c.want {
+			t.Errorf("shipSeaNear(%v, %g) = %v, want %v", c.onShip, c.rng, got, c.want)
+		}
+	}
+}
+
+// ADR 0072 slice 3: the launch view's canvas follows the player's Look, read
+// from the OrbitView it shares settings with.
+func TestLaunchViewCanvasFollowsTheLookSetting(t *testing.T) {
+	th := launchThemeForTest()
+	hud := NewOrbitView(th)
+	v := NewLaunchView(th, hud)
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for set, want := range map[settings.Look]widgets.Look{
+		settings.LookSolidCoarse: widgets.LookSolidCoarse,
+		settings.LookSolidFine:   widgets.LookSolidFine,
+		settings.LookDots:        widgets.LookDots,
+	} {
+		s := settings.Default()
+		s.SetLook(set)
+		hud.SetSettings(s)
+		v.Render(w, 120, 40)
+		if got := v.canvas.Look(); got != want {
+			t.Errorf("%s: launch canvas look %d, want %d", set, got, want)
+		}
+	}
 }

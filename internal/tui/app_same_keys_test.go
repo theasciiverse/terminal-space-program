@@ -710,6 +710,21 @@ func typeAltitude(a *App, s string) {
 	a.Update(keyType(tea.KeyEnter))
 }
 
+// ADR 0073 guard 8: the raise card prints the lit tank's propellant, so a lone
+// PPE reads xenon where a Starlink reads argon.
+func TestLRaiseCardNamesXenonForPPE(t *testing.T) {
+	a, c := starlinkApp(t, 290e3)
+	c.Stages = []spacecraft.Stage{spacecraft.NewFromLoadout("Gateway").Stages[0]}
+	c.Name = "PPE"
+	c.SyncFields()
+	c.State.M = c.TotalMass()
+	typeAltitude(a, "550")
+	view := a.View()
+	if !strings.Contains(view, "kg xenon") || strings.Contains(view, "argon") || !strings.Contains(view, "at 2.33 N") {
+		t.Fatalf("PPE raise card lacks kg xenon / 2.33 N, or names argon:\n%s", view)
+	}
+}
+
 // L opens the altitude box; enter on a number asks with the computed cost; two
 // y orders the raise. The 290 km fixture's 147 m/s and 5.0 kg are the ADR's;
 // the time is 697,5xx s (8d01h), not the ADR's 8d 02h, which divided the
@@ -989,5 +1004,29 @@ func TestLSpreadRefusalFlashes(t *testing.T) {
 	}
 	if _, ok := a.world.SpreadStatus(id); ok {
 		t.Error("a refused spread left orders")
+	}
+}
+
+// B1: under an engaged Site+ the arrows are consumed and write no trim (the
+// hold ignores trims, so they would pile up for the next hand-flown hold).
+func TestArrowsWriteNoTrimUnderEngagedSite(t *testing.T) {
+	a, c := padApp(t)
+	c.AttitudeMode = spacecraft.BurnSite
+	c.Landing = &spacecraft.LandingAutopilot{}
+	press := func() {
+		for _, k := range []tea.KeyType{tea.KeyLeft, tea.KeyRight, tea.KeyUp, tea.KeyDown} {
+			a.Update(keyType(k))
+			a.Update(tea.KeyMsg{Type: k, Alt: true})
+		}
+	}
+	press()
+	if c.PitchTrim == 0 && c.HeadingTrim == 0 {
+		t.Fatal("instrument: arrows write no trim even with the autopilot off")
+	}
+	c.PitchTrim, c.HeadingTrim = 0, 0
+	c.Landing.Engaged = true
+	press()
+	if c.PitchTrim != 0 || c.HeadingTrim != 0 {
+		t.Errorf("engaged Site+: pitch trim %v heading trim %v, want 0", c.PitchTrim, c.HeadingTrim)
 	}
 }

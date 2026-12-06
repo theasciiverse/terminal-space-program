@@ -98,6 +98,9 @@ func TestSpawnRowTailIsDim(t *testing.T) {
 			continue // the plain Falcon 9 row; the Dragon stacks carry 4 stages
 		}
 		checked++
+		if !strings.Contains(p, "dry 29.60 t") { // ADR 0064 decision 3
+			t.Errorf("Falcon 9 row dry cell: %q, want dry 29.60 t", p)
+		}
 		r := raw[i]
 		tailAt := strings.Index(r, "2 stages")
 		if tailAt < 0 {
@@ -113,6 +116,36 @@ func TestSpawnRowTailIsDim(t *testing.T) {
 	}
 	if checked != 1 {
 		t.Fatalf("expected exactly one Falcon 9 row, saw %d", checked)
+	}
+}
+
+// ADR 0065 S1 / decision 2: Lunar Relay Carrier x3 sits under Satellites &
+// Payloads beside the Comsat Carrier, 3.840 t dry on four stages.
+func TestSpawnFormLunarRelayCarrierRow(t *testing.T) {
+	s := NewSpawnCraft(Theme{})
+	s.Reset(nil, "", nil, "", "", nil)
+	s.showAll = true
+	group, row, groupOfRow := "", "", ""
+	for _, ln := range strings.Split(stripANSI(s.Render(140, 0)), "\n") {
+		if r := []rune(ln); len(r) > 98 {
+			ln = string(r[:98])
+		}
+		txt := strings.TrimSpace(strings.Trim(ln, "│ "))
+		if txt == "Satellites & Payloads" || txt == "Mission Stacks" || txt == "Landers & Capsules" || txt == "Launch Vehicles" {
+			group = txt
+		}
+		if strings.HasPrefix(strings.TrimLeft(txt, "▸ "), "Lunar Relay Carrier x3 ") {
+			row, groupOfRow = txt, group
+		}
+	}
+	if row == "" {
+		t.Fatal("spawn form has no Lunar Relay Carrier x3 row")
+	}
+	if groupOfRow != "Satellites & Payloads" {
+		t.Errorf("row is under %q, want Satellites & Payloads", groupOfRow)
+	}
+	if !regexp.MustCompile(`dry 3\.840 t\s+fuel .*4 stages`).MatchString(row) {
+		t.Errorf("row = %q, want dry 3.840 t and 4 stages", row)
 	}
 }
 
@@ -143,7 +176,7 @@ func TestSpawnFormStarlinkRow(t *testing.T) {
 	if groupOfRow != "Satellites & Payloads" {
 		t.Errorf("row is under %q, want Satellites & Payloads", groupOfRow)
 	}
-	if !regexp.MustCompile(`dry 47\.26 t\s+fuel .*26 stages`).MatchString(row) {
-		t.Errorf("row = %q, want dry 47.26 t and 26 stages", row)
+	if !regexp.MustCompile(`dry 47\.36 t\s+fuel .*Isp 282s\s+26 stages`).MatchString(row) {
+		t.Errorf("row = %q, want dry 47.36 t, Isp 282s and 26 stages (the width guard: a 24-cell name pushes Isp off every row, ADR 0073 guard 10)", row)
 	}
 }

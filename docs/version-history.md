@@ -2,6 +2,164 @@
 
 Newest first. One headline per release, then the concrete changes and the issues they closed.
 
+### v0.72.0
+
+Three looks on F8, and the Gateway and Europa Clipper on a Falcon Heavy (ADR 0072, ADR 0073; PRs `#1047`, `#1048`, `#1049`, `#1053`, `#1054`, `#1055` to `#1066`, `#1074`; closes `#779`, `#849`, `#1040` to `#1044`; tag `v0.72.0`). Save schema unchanged (25).
+
+- **Three looks on `F8`.** Dots (the default), solid coarse and solid fine. In a solid look planets, hulls and the navball draw as filled squares, two colours a cell, in the map, the launch view, `V`, the Proximity View and the landing view. Lines stay dots (orbits, the V-bar, range rings). The look is yours alone and is saved in your settings; a flash names it. If your terminal shows boxes, press `F8` again. No font is ever required; the README lists the terminals known to draw them.
+- **Falcon Heavy + Gateway.** The first two Gateway modules, PPE docked to HALO, ride a Falcon Heavy toward a 33,900 km apogee. Standalone `Gateway` spawns the docked pair in orbit; `U` splits PPE from HALO, and each has one port to dock back or take a visitor.
+- **Falcon Heavy + Clipper.** A 6.0 t Europa Clipper on 220 N, from the Falcon Heavy or alone as `Europa Clipper`. Both Falcon Heavy launches are flown from the pad in the test suite against the real injections, with margin to spare.
+- **Xenon spiral.** PPE's Hall thrusters give 2.33 N at 2,670 s. `L` now spirals a docked stack that is all yours (not one with another player's vessel in it), and the card and flashes say `xenon`. `U` stops a running spiral, and so does dropping a stage with `space`.
+- **Newtons under 1 kN.** The spawn picker, the VAB stage header print `2.33N`, `220N`, `0.17N` for engines under 1 kN; 1 kN and up read as before.
+- **Cutoff staging (`#1047`).** Dropping a stage clears the cutoff solver's state for it, so the core no longer inherits the dropped boosters' clock, and the climb solver no longer runs through a dropped stage's landing burn (`#1040`, `#1041`).
+- **CLI.** `--loadout Falcon-Heavy --launch-site KSC` now spawns with the spawn form's recovery defaults (core `60% (auto)`), and the README and `--help` explain `--loadout` and `--launch-site` (`#1054`, `#1048`). Ending the last flight in the `V` close view returns to the previous view; an untargeted drone ship draws on LZ-1 (`#1042`, `#1043`).
+- **Launch view trail.** The breadcrumb trail stops at the Orbit Floor and is dropped when you reach another body, so it no longer swirls around a vessel far from the planet (`#1066`).
+- **Tests.** The slow `internal/sim` tests skip under `go test -short` (41 s instead of 218 s), so nixpkgs fits its 10 minute limit; CI still runs all of them (`#1061`). The multiplayer server waits for its report writer at shutdown, so no report lands after it stops (`#1074`).
+- **Known issues.** The real Gateway orbit (NRHO) cannot be flown (`#1050`); HALO has one port, not its real three (`#1052`); what `Deploy` or a dock does to a spiral already running on a stack is not handled. `--launchpad` with no `--loadout` gets no recovery defaults. The solid looks were not checked on Apple Terminal or Warp, and the solid looks cost about 10 to 15% more per idle frame than dots (`#1073`).
+
+### v0.71.0
+
+Drone ships at sea, a clock when the stage can't get home, and planted burns that fly true (ADR 0071; PRs `#1024` to `#1033`, `#1036`, `#1038`, `#1045`, `#1046`; closes `#992`, `#1010` to `#1015`, `#1018` to `#1023`, `#1034`, `#1037`; tag `v0.71.0`). Save schema unchanged (25).
+
+- **The drone ship is at sea.** On the approach the landing view's ground is ocean blue, the ship is a `▄⚑▄` deck and the OVERHEAD inset is backed in blue. On the globe and at LZ zoom the ship is `▬`; F3's `ships [s]` row hides it. Within 10 km of the ship `V` shows the water and the deck too. Ships in existing saves draw at sea.
+- **`DRY T-`.** While no landing works on the climb, the ENGINE badge of a stage with a ship set counts to an empty tank instead of a cutoff, and one Event Flash says why when the last fuel that lands passes (`#1022`, `#992`).
+- **Engine count.** During the landing burn the ENGINE box reads `eng: 3/9` (`1/9` on one engine), and the recording has `landing burn: 3 engines` (`#1023`).
+- **A planted burn ignores your trims.** It flies its node's direction, so a heading left over from `G`'s launch window no longer turns a circularize sideways (`#1037`). Manual burns and holds still take the trims.
+- **Correction burns.** Only a stage being recovered plants one, and each landing can get its own (`#1010`, `#1014`).
+- **Views.** `]` keeps the close view on the next flying vessel (`#1018`); the map title names your vessel once (`#1019`); vessels you are not flying and dropped stages draw dim grey (`#1020`).
+- **Planner.** `H` skips a replan that changes nothing on Earth-to-Mars and Moon-return plans (`#1013`).
+- **Known issues.** An older build loads a `ship auto` save without its warp cap or 3 s solve spacing; nothing crashes and the core still lands (`#1015`). A ship landing whose plan stands to an almost empty tank can still burn dry with no flash (`#1039`). Dropping Falcon Heavy's boosters by hand before BECO leaves the boosters' cutoff on the core (`#1040`).
+
+### v0.70.0
+
+Falcon Heavy's core comes home, and boosters land on the pad (ADR 0071; PRs `#997`, `#1000`, `#1002`, `#1003`, `#1004`, `#1006` to `#1009`; closes `#996`, `#998`, `#999`, `#1001`; tag `v0.70.0`). Save schema unchanged (25).
+
+- **`recover: ship auto`.** The Falcon Heavy core's new default. The drone ship starts 250 km out and stays under the core's fall until MECO, so the core cuts off at the smallest reserve that lands and comes down on the ship. `enter` still types a distance.
+- **The drone ship follows your heading.** It sits downrange along the launch heading, not due east, so a climb to an inclined orbit still finds it (`#998`).
+- **Boosters land on the pad.** After the boostback a short correction burn trims the stop, so low drops and flat climbs land inside the circle (`#999`). A fall faster than 2,000 m/s at 70 km gets an entry burn of at least 100 m/s.
+- **No more hovering until dry.** A booster that cannot reach its site lands softly where it is. When one engine cannot land the stage, the landing burn lights three.
+- **`V` remembered per vessel.** A vessel left in the launch or surface view opens in it again when you switch back (`#1001`).
+- **Burn time across stages.** A burn that outlasts the lit stage is timed across every stage it needs, so the node starts early enough (`#996`).
+- **Settings.** `tab` jumps between the left and right columns.
+- **Nix.** `nix run github:jasonfen/terminal-space-program` runs any commit or release straight from the repo.
+- **Known issues.** A drone ship typed far out (about 1,100 km) gets no cutoff (`#995`); a landing from orbit on `N` plants a tiny correction burn and two extra recording rows (`#1010`); a vessel gets only one correction burn per session (`#1014`); an older build loads a `ship auto` save but without its warp cap (`#1015`).
+
+### v0.69.0
+
+Landing zones, recovered boosters and Dragon's SuperDracos (ADR 0068, ADR 0069, ADR 0070; PRs `#943` to `#991`; closes `#935`, `#936`, `#937`; tag `v0.69.0`). Save schema 25 (LZ layouts and claims, recovery picks, the engine a burn was planned on; older saves migrate).
+
+- **Landing zones.** Sites carry numbered LZ circles, drawn in OVERHEAD and on the map; `+`/`-` add and drop LZs on your own flag, left/right on the `t` card choose one. `N` and `B` claim an LZ and hand you the next free one when a partner's lander sits on it. Map zoom reaches LZ scale on Earth, Mars and the Moon.
+- **Boosters come home.** The pad card's `recover:` row sends a first stage to LC-13's LZ or a drone ship downrange. The climb cuts the engines itself at the landing reserve (`MECO: … kg held`); `space` drops the stage, which flies boostback, entry burn and a one-burn landing on its own while you fly on. Falcon Heavy's side boosters land on two LZs, and its core holds 60 % until BECO. A drop that cannot land is refused with the reason (`needs … m/s`, `landing burn lights … up`).
+- **One-burn landings.** A marked vessel's landing burn ends at the ground at 2 m/s on its landing throttle, lit at the cue; `N` plans a 1.5 t propellant margin and its forecast matches the flown burn.
+- **Dragon.** The SuperDracos are a second engine mode (568 kN); `N` on a Dragon flies the deorbit on them, drops the trunk, arms the chute, flies the canopy and lands on the flag, with or without the chute. After S2 drops the vessel keeps the name Dragon.
+- **Engines breathe.** Isp blends from sea level to vacuum as the air thins and thrust follows it, so a first stage gains thrust as it climbs (ADR 0070).
+- **Air and warp.** A descent through air lands at the same point at every warp; warp works through the air and under the canopy; capsules, landers and dropped stages fall by their own size and mass (`#937`); a chute opening fast no longer throws the vessel off (`#935`); the touchdown flash reads right beside the flag (`#936`).
+- **Flying.** The title row reads `T+` mission elapsed time, kept by dropped stages; switching vessels leaves every hand burn lit; a flying vessel bounces off a landed one instead of passing through, and touchdowns are set down clear of landed hulls; a planted burn flies the engine it was planned on.
+- **Known issues.** A drone-ship return after a very flat climb (pitch kick earlier than about T+8.5 s) gets no automatic cutoff and the booster is lost; a bare Falcon 9 to a ship 350 km out gets no cutoff; Falcon Heavy boosters to a drone ship at 10x are untested.
+
+### v0.68.0
+
+Start on a save from the command line, and the v0.67.0 known issues fixed (PRs `#933`, `#934`, `#938` to `#941`; closes `#881`, `#891`, `#911`, `#915`; tag `v0.68.0`). Save schema unchanged (23).
+
+- **`--load <name|path>`.** Starts the game on a save, by the name the Load menu shows (`[AUTOSAVE 1]`) or a file path. With `--serve` the host's own game starts from it; guests keep their own. Refused beside the spawn flags or `--reset-fleet`, and for a name that matches more than one save.
+- **Old wrecks stay put.** A wreck from a save older than v0.66.0 gets its crater and wreck site on load and stops drifting over the ground (`#881`).
+- **Joining from another save.** A session no longer brings back the flags of a different save you played it with before, and flag 1 no longer collides (`#891`).
+- **The planned-burn `Δ` stays on the burn.** On the heliocentric map it no longer slides along the arc and snaps back (`#911`).
+- **Landing view.** `⌖` draws for a landed-vessel target too; `miss:`/`cross:` clear once the tank is dry instead of freezing; `N` engaged in a hover fixes the aim's plane, so a 100 m aim no longer moves the site 146 m; the ground-update flash names the vessel when it is not the one you fly; the OVERHEAD inset no longer traces the stop a second time each frame.
+- **Landers.** Older saves and VAB-built landers take the LM RCS figures (890 N, 287 kg). VAB-built and edited stacks keep their landing-computer error through a save.
+- **Flight Recording.** A trim or aim press while paused is stamped at the press; `bump:` rows land in both vessels' files; background rows fill `close`, `tca` and `Δincl`.
+- **Known issues.** A chute opening fast in thick air can throw the vessel off at absurd speed (`#935`); the touchdown flash can say out of reach for an air landing beside the flag (`#936`); the Token Pod falls at 566 m/s on Kern without its chute (`#937`).
+
+### v0.67.0
+
+Landing autopilot (ADR 0067; PRs `#896` to `#907`, `#912` to `#918`, `#920` to `#931`; closes `#880`, `#882`, `#886`; tag `v0.67.0`). Save schema 23 (each vessel keeps its own navball frame; older saves migrate).
+
+- **`N` lands itself.** On a targeted site `N` plants the deorbit burn, switches the navball to `[SITE]` and engages `Site+ auto`: coast, brake, approach, final, touchdown, with another vessel active if you like. `Z`/`X` hand the throttle back; `b` or any hold key takes it off. `Site+ auto <phase>` reads amber in GUIDANCE.
+- **`q` in `[SITE]` is a nose hold.** Retrograde through the brake, straight up in final; the throttle stays yours and the arrows trim the nose. `e` holds straight up (`Site−`). `B` plants the deorbit burn onto the site and engages nothing.
+- **The cue plans a 10% reserve.** Every vessel's `▸ brake at ...` and `stop:` read `rsv 10%` and agree with the point the plan lights.
+- **Landing view.** `o` on a flag or a landed vessel opens a site-centred side picture: ground, flag, the stop arc, a LANDING chip (`alt rate:`, `fwd vel:`, `lat vel:`, `stop:`, `twr:`, `aim:`) and an OVERHEAD inset top-right that `F2` hides. `V` draws the targeted flag.
+- **The computer's site.** An Apollo-era vessel with no link at the burn reads a site 2 km along and 1 km across (1σ) off the flag, `⌖` beside `⚑`; a link fixes it to 3 m, and the first link before the brake corrects it once (`⚑ update: site moved ...`). Modern vessels read 3 m.
+- **Aim arrows under `N`.** Arrows move the aim by range (1 km, 250 m, 25 m; `alt` 10 m), `|` re-aims, TARGET shows `aim:`. Under the `q` hold the arrows trim instead.
+- **Rate of descent.** Under `N`, in approach and final, `e`/`q` click the sink rate 1 m/s (`alt` 0.3).
+- **RCS in `[SITE]`.** With RCS armed `q`/`e` pulse along the track, `a`/`d` across it, `w`/`s` up and down; refused while `N` flies. The Lander and LM carry 890 N and 287 kg of monoprop.
+- **`G` warps to the brake.** With no node planted, `G` warps to 30 s before the brake cue. A deorbit refused for a low orbit says `brake needs 67 km, orbit 50 km`.
+- **Landers.** Crewed Lander and Uncrewed Lander in the spawn form; the LM, CSM and both landers reach Earth from the Moon (near side).
+- **Readouts.** Descent readouts look 45 min ahead; `miss:` no longer steps ~85 m on a steady brake; touchdown reads `(need < 10)`; NAVIGATION `horiz:` goes red without the CRASH words; crash speed is ground-relative.
+- **Flight Recording.** Logs every key that changes trim, aim, rate, nav frame or hold, and writes burns, touchdowns, crashes and docks for every vessel, not only the active one.
+- **Fixes.** A targeted flag keeps its cell when the closest-approach X falls on it (`#882`); landed vessels link out to the horizon of a 5 m antenna, 8.3 km on the Moon (`#880`); TARGET `Δincl:` no longer pushes `lead:` right.
+- **Known issues.** Wrecks from older saves still drift over the ground (`#881`). Joining a session from a different save brings back that save's old flags, and flag 1 collides (`#891`). Older saves keep their stored lander monoprop (242 kg) until the vessel is respawned. VAB-composed landers do not take the LM RCS figures.
+
+### v0.66.1
+
+The COVERAGE notice says what it measures (PR `#895`, closes `#894`; tag `v0.66.1`). Save schema unchanged.
+
+- **`covered` on its own row.** The notice reads `covered 48h of 48h` between the site name and the gap line, so the linked time is labelled.
+- **A fully linked lap reads the lap.** It read one sample past it (`48h01m of 48h`); the lap's end sample is no longer counted twice.
+
+### v0.66.0
+
+Surface sites (ADR 0066; PRs `#865` to `#873`, `#884`, `#885`, `#887`; fixes `#870`, `#888` to `#890`, `#892`, `#893`; tag `v0.66.0`). Save schema 21, session meta version 6.
+
+- **Flags and wrecks.** Every soft touchdown plants a flag, `Lander-1 site`; a crash leaves a wreck, `Lander-2 wreck`, that stays where it hit instead of drifting with the ground and outlives `E`. Both draw on the body disk (`⚑`, `☠`) and `j` names them.
+- **Target menu.** `t` opens a card: VESSELS, SITES ON THE MOON, PARTNERS, BODIES, nearest first. `t t` takes the first row as one `t` did. On your own site `r` renames and `d` deletes.
+- **Surface marks.** `F3` shows or hides landed vessels, flags, wrecks, partners' marks and the coverage tint. It is remembered in Settings.
+- **Landing beside a site.** Aim at a site or a landed vessel and TARGET reads `ground:`, `bearing:`, `miss:`, `cross:` and `lpd:` while you fly; `miss:` is signed, `+` long of the site and `−` short.
+- **Deorbit onto a site.** `N` plants one retro node that stops the vessel on the targeted site; the TARGET rows read the stop point.
+- **Coverage follows the target.** The COVERAGE notice reads for the site you aimed at, and the body is tinted green where the ground is linked right now.
+- **Multiplayer.** A friend's parked lander appears as a ghost at its spot; partners' relays carry your traffic; the session keeps every player's flags and wrecks and draws them on your map; a friend's crashed vessel sits on its crater; a server restart brings every absent player's vessels back from the first frame.
+
+### v0.65.0
+
+The Falcon Heavy and the lunar relays (PRs `#850` to `#852`, `#853` to `#857`; tag `v0.65.0`). Save schema unchanged.
+
+- **Falcon Heavy.** A new launch vehicle in the picker: a Falcon 9 core with a pair of Side Boosters, 27 engines, 22,821 kN, TWR 1.63 on the pad. All 27 light at 100%; `c` then `X` throttle the core down while the boosters burn. `space` drops the Side Boosters, two halves to either side, and you fly the core and F9-S2 as a Falcon 9. The VAB cracks the pair open into engines and tanks.
+- **Falcon 9 figures corrected.** F9-S2 is 981 kN and 4.0 t (was 934 kN, 3.9 t); both stages are 3.7 m wide (was 3.66). Falcon 9 vehicles carry 100 kg less to orbit (Δv 15,189, was 15,274), the second stage burns 374 s instead of 393 s, and the Starlink x24 stack reads Δv 9,596 (was 9,610). Saves with the old stages load unchanged.
+- **Lunar Relay.** A 280 kg satellite: argon thruster, probe core, 100,000 km relay antenna. It reaches a DSN dish from lunar apolune.
+- **Lunar Relay Carrier x3.** The NTR Tug with three Lunar Relays, under Satellites & Payloads, Δv 11,891 m/s. `Y` releases `Lunar Relay-1` to `-3`.
+- **Frozen ellipse at the Moon.** On the spawn form `→` past the 42,954 km ceiling reads `frozen ellipse`: 1,748 x 17,409 km, 57°, 30h00m46s, apolune over the south pole. INCLINATION and DIRECTION read `set by the frozen ellipse`. Spawns land a fifth of a lap apart. `--altitude frozen` does the same from the command line.
+- **Far Side Relay.** A challenge rung after Relay Constellation and Luna Capture: release a Lunar Relay in lunar orbit, then cover the south pole for a whole 30 h lap. Two relays half a lap apart pass; one covers 86%.
+- **COVERAGE notice.** While Far Side Relay is your rung: `COVERAGE  Moon south pole  25h of 30h`, then `gap in 12h54m, lasts 4h13m`, `gap now, 4h left` or `no gap this lap`, and the relay count. Below SPREAD; F2 clears it.
+- **`docs/constellation-deploy.md`** gains "On an ellipse": the apolune release and the perilune phasing table.
+
+### v0.64.12
+
+The Flight Recording carries your target, and TCA stops pretending at the edge of its search (PR `#847`; tag `v0.64.12`). Save schema unchanged.
+
+- **Target columns in the Flight Recording.** Every row now names the targeted vessel and reads its range (to the metre under 10 km), relative speed, closest approach and TCA, the plane angle and the lead, the numbers the TARGET box shows; `-` with no target.
+- **Multi-day T+ stays in its column.** Past a day (`1d06:33:20`) the T+ value no longer pushes the rest of the row two cells right.
+- **`TCA: > 4h`.** When you are still closing on the target as the 4 h closest-approach search ends, TCA reads `> 4h` and approach `—` instead of `T-4h00m` and the gap at the edge; the map draws no ✕ there, and the recording writes `>4:00:00`.
+
+### v0.64.11
+
+Warp eases off before the ground, a landed vessel stays on it, and the Rendezvous Planner works in low lunar orbit (PRs `#844`, `#845`, `#846`; tag `v0.64.11`). Save schema unchanged.
+
+- **Warp can't carry you into the ground.** Coasting into the ground with the engine off, warp glides down and is 1× for the last 30 s before impact. An LM falling onto the Moon used to cross its last 800 m in one 107 s step at 2145×.
+- **`alt+g` skips an apsis past the ground.** On a path into the surface only an apoapsis you are still climbing to is a target; a periapsis inside the Moon used to be one.
+- **The ground stays under a landed vessel.** In the surface view, a vessel landed in this session no longer floats above the ground through warp (after 2 h a landed LM drew ~130 m up).
+- **Rendezvous Planner at Apollo altitudes.** Airless bodies keep a 5 km periapsis floor instead of Earth's 50 km, so `K` plants rows from a 10 × 50 km lunar orbit; a burn that doesn't lower periapsis passes anywhere above the surface.
+
+### v0.64.10
+
+Launch offers to resume your last flight (PR `#843`; tag `v0.64.10`). Save schema unchanged.
+
+- **`Resume your last flight?`** When an autosave exists (quitting with save writes one), a card at launch names the vessel and when it was saved. `y` resumes the newest autosave, `n` or `Esc` starts a new game. A `--serve` host still resumes without asking; a start with flags such as `--orbit` never asks.
+
+### v0.64.9
+
+Warp to an apsis from NAVIGATION or `alt+g` (PR `#841`; tag `v0.64.9`). Save schema unchanged.
+
+- **» beside Ap and Pe.** Clicking the `»` after either countdown in NAVIGATION (or the countdown itself) warps to 30 s before that apsis and hands you 1×. It shows `■` while running; click again to cancel. `G`, `/` and `[■Burn]` cancel it too.
+- **`alt+g` is the key for it.** The first press goes to the nearer apsis, the second to the other, the third cancels.
+- **The whole-system camera moves to `alt+s`** (it was `alt+g`).
+
+### v0.64.8
+
+Entries survive high warp, G's heading survives `;`, and Flight Recording fixes (PRs `#838`, `#839`, `#840`; tag `v0.64.8`). Save schema unchanged.
+
+- **High warp can't wreck an entry.** While any vessel flies inside an atmosphere warp stops at 1000×, and every integration step there is at most half a second. A lunar return entering at 1000× used to take one 50-second step into thick air and "crash" at 528 km/s.
+- **The launch heading survives a `;` cycle.** On the pad, stepping the nav frame through PORT no longer erases the heading `G` set. In flight, reaching PORT still clears the surface trims.
+- **Flight Recording.** Docking no longer writes a third vessel's numbers into your file or hands it your target. `touchdown:` and `crash:` speeds are relative to the ground, so a chute landing reads its few m/s instead of the planet's spin (449 m/s at 14.8S). Arming and deploying a chute get `chute: armed` / `chute: deployed` rows.
+
 ### v0.64.7
 
 Heading trim no longer turns you round in flight (PR `#837`; tag `v0.64.7`). Save schema unchanged.

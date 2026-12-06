@@ -1,12 +1,19 @@
 package tui
 
 import (
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/jasonfen/terminal-space-program/internal/orbital"
+	"github.com/jasonfen/terminal-space-program/internal/render"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
+	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
 )
 
 func pressKey(a *App, r rune) (tea.Model, tea.Cmd) {
@@ -205,6 +212,7 @@ func TestPlanningKeysRefuseWhenCraftNotVisible(t *testing.T) {
 		{"PlanIncl", 'I', "inclination: vessel not in this system"},
 		{"PlanCircularize", 'C', "circularize: vessel not in this system"},
 		{"PlanRendezvous", 'K', "rendezvous: vessel not in this system"},
+		{"PlanDeorbit", 'N', "deorbit: vessel not in this system"},
 		{"RefinePlan", 'R', "refine: vessel not in this system"},
 		{"Maneuver", 'm', "maneuver: vessel not in this system"},
 	}
@@ -436,5 +444,112 @@ func TestAttitudeKeysRefuseNoVessel(t *testing.T) {
 			}()
 			pressKey(a, r)
 		}()
+	}
+}
+
+// ADR 0066 decision 21: N plants the deorbit burn and flashes it; the footer
+// lines are facts only; a second burn blocks it but its own node does not.
+func TestDeorbitKeyFlashAndRefusals(t *testing.T) {
+	a, err := New(nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.active = screenOrbit
+	w := a.world
+	c := w.ActiveCraft()
+	for _, b := range w.System().Bodies {
+		if b.ID == "moon" {
+			c.Primary = b
+		}
+	}
+	st, _ := spacecraft.BuildModule(spacecraft.StageModuleLanderID)
+	c.Stages = st
+	c.SyncFields()
+	c.Nodes, c.Landed, c.Crewed, c.Controllable = nil, false, true, true
+	r := c.Primary.RadiusMeters() + 100000
+	c.State.R = orbital.Vec3{X: r}
+	c.State.V = orbital.Vec3{Y: math.Sqrt(c.Primary.GravitationalParameter() / r)}
+	c.State.M = c.TotalMass()
+	lat, lon := render.WorldToBodyFixed(c.Primary, render.Vec3{X: 0.5, Y: math.Sqrt(3) / 2}, w.Clock.SimTime)
+	w.Sites = append(w.Sites, sim.Site{ID: 1, Body: c.Primary.EnglishName, System: w.System().Name, LatDeg: lat, LonDeg: lon, Name: "Lander-1 site"})
+	w.NextSiteID = 1
+
+	w.RecordingsDir = t.TempDir()
+	if err := w.OpenActiveRecording(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(w.CloseRecording)
+	refusedRows := func() int { // Fix J: one recording row per refused press, none for a plant
+		n := 0
+		files, _ := filepath.Glob(filepath.Join(w.RecordingsDir, "*.txt"))
+		for _, f := range files {
+			b, _ := os.ReadFile(f)
+			n += strings.Count(string(b), "deorbit refused: ")
+		}
+		return n
+	}
+	pressKey(a, 'N')
+	if a.statusMsg != "deorbit: no site targeted, press t" {
+		t.Errorf("no target: %q", a.statusMsg)
+	}
+	if n := refusedRows(); n != 1 {
+		t.Errorf("refused rows after a refusal = %d, want 1", n)
+	}
+	w.SetTargetSite(1)
+	pressKey(a, 'N')
+	if n := refusedRows(); n != 1 {
+		t.Errorf("a plant wrote a refusal row: %d", n)
+	}
+	if !strings.HasPrefix(a.statusMsg, "deorbit onto Lander-1 site → ") || !strings.Contains(a.statusMsg, " m/s retro in ") || !strings.Contains(a.statusMsg, ", stop ") {
+		t.Errorf("flash = %q, want deorbit onto <site> → N m/s retro in T, stop D long|short", a.statusMsg)
+	}
+	if len(c.Nodes) != 1 {
+		t.Fatalf("%d nodes, want 1", len(c.Nodes))
+	}
+	w.PlanNode(sim.ManeuverNode{Mode: spacecraft.BurnRetrograde, DV: 10, Event: spacecraft.TriggerNextApo, AdvisoryKey: sim.AdvisoryKeyEntry}) // a boostback's entry burn is N's too
+	pressKey(a, 'N')                                                                                                                           // its own node does not block it
+	if len(c.Nodes) != 1 || strings.Contains(a.statusMsg, "already planted") {
+		t.Errorf("second N: %d nodes, %q, want it to replace its own node", len(c.Nodes), a.statusMsg)
+	}
+	w.PlanNode(sim.ManeuverNode{Mode: spacecraft.BurnPrograde, DV: 10, Event: spacecraft.TriggerNextApo})
+	pressKey(a, 'N')
+	if !strings.HasPrefix(a.statusMsg, "deorbit: a burn is already planted (") || !strings.HasSuffix(a.statusMsg, "); clear it in [m] first") {
+		t.Errorf("with another burn: %q", a.statusMsg)
+	}
+	if n := refusedRows(); n != 2 {
+		t.Errorf("refused rows after the second refusal = %d, want 2", n)
+	}
+}
+
+// The off-track refusal words: the angle and when the ground brings the site
+// under the track, or the latitude the orbit never leaves.
+func TestDeorbitRefusalWords(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&sim.DeorbitOffTrackError{OffDeg: 4.2, Reaches: true, UnderIn: 7*time.Hour + 40*time.Minute}, "site 4.2° off your track, under it in 7h40m"},
+		{&sim.DeorbitOffTrackError{OffDeg: 80, LatDeg: -78, ReachDeg: 51.6}, "site at 78°S, your orbit reaches 51.6°"},
+		{sim.ErrDeorbitFalling, "already falling, fly miss:"},
+		{&sim.BoostbackNoLandingError{CueAltM: 163225}, "landing burn lights 163.2 km up"}, // ADR 0069 decision 14
+		{sim.ErrBoostbackNoSolution, "no boostback lands on the site"},
+		{&sim.BoostbackShortError{Need: 3742, Have: 2934}, "needs 3742 m/s, stage has 2934 m/s"},
+	} {
+		if got := deorbitRefusal(tc.err); got != tc.want {
+			t.Errorf("deorbitRefusal = %q, want %q", got, tc.want)
+		}
+	}
+	// the boostback footer (decision 14): same shape as the deorbit's, no "retro"
+	for _, tc := range []struct {
+		plan sim.DeorbitPlan
+		want string
+	}{
+		{sim.DeorbitPlan{Site: "LZ-1", DV: 1343, In: 4 * time.Second, LongM: -12, Boostback: true}, "boostback onto LZ-1 → 1343 m/s in 4s, stop 12 m short"},
+		{sim.DeorbitPlan{Site: "LZ-1", DV: 1343, In: 4 * time.Second, LongM: -12, Boostback: true, EntryDV: 670}, "boostback onto LZ-1 → 1343 m/s in 4s, stop 12 m short, entry 670 m/s"},
+		{sim.DeorbitPlan{Site: "LZ-1", DV: 1343, In: 4 * time.Second, LongM: -12}, "deorbit onto LZ-1 → 1343 m/s retro in 4s, stop 12 m short"},
+	} {
+		if got := deorbitFlash(&tc.plan); got != tc.want {
+			t.Errorf("deorbitFlash = %q, want %q", got, tc.want)
+		}
 	}
 }

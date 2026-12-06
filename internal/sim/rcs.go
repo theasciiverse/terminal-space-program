@@ -16,12 +16,32 @@ func (w *World) CycleEngineMode() {
 	if w.ActiveCraft() == nil {
 		return
 	}
-	if w.ActiveCraft().EngineMode == spacecraft.EngineMain {
+	c := w.ActiveCraft()
+	switch {
+	case c.EngineMode == spacecraft.EngineMain && c.HasSuperDraco():
 		w.StopManualBurn()
-		w.ActiveCraft().EngineMode = spacecraft.EngineRCS
+		c.EngineMode = spacecraft.EngineSuperDraco
+	case c.EngineMode == spacecraft.EngineRCS:
+		c.EngineMode = spacecraft.EngineMain
+	default: // main without SuperDracos, or superdraco
+		w.StopManualBurn()
+		c.EngineMode = spacecraft.EngineRCS
+	}
+}
+
+// ToggleRCS flips between RCS and the main engine, the navball's RCS button
+// (a Dragon's `r` also visits superdraco; the button never does).
+func (w *World) ToggleRCS() {
+	c := w.ActiveCraft()
+	if c == nil {
 		return
 	}
-	w.ActiveCraft().EngineMode = spacecraft.EngineMain
+	if c.EngineMode == spacecraft.EngineRCS {
+		c.EngineMode = spacecraft.EngineMain
+		return
+	}
+	w.StopManualBurn()
+	c.EngineMode = spacecraft.EngineRCS
 }
 
 // CycleRCSPulseScale steps the active craft's RCS pulse magnitude to the
@@ -74,12 +94,24 @@ func (w *World) FireRCSPulse(mode spacecraft.BurnMode) bool {
 	if w.ActiveCraft().ActiveBurn != nil {
 		return false
 	}
+	// ADR 0067 decision 5: the landing autopilot owns the engine, as a planted
+	// burn does; and Site+ itself is no pulse direction (SITE-frame RCS is S5).
+	if w.ActiveCraft().Landing.Owns() || mode == spacecraft.BurnSite {
+		return false
+	}
 	// v0.9.2+: BurnDirection handles surface modes + pitch trim.
 	// v0.9.3+: resolve target snapshot for the four target-relative
 	// modes; non-target modes ignore the snapshot.
 	rT, vT, _ := w.TargetStateRelativeToActivePrimary()
 	// ADR 0053 slice C: the PORT-frame pulses also need the target's nose.
 	aT, _ := w.TargetPortAxis()
+	if mode.IsSitePulse() { // ADR 0067 decision 9: the landing view's track is the SITE frame's fwd
+		st, ok := w.surfaceProximityState(w.ActiveCraft())
+		if !ok {
+			return false
+		}
+		aT = st.Frame.AlongTrack
+	}
 	dir := w.ActiveCraft().BurnDirectionWithTargetAtt(mode, rT, vT, aT)
 	if dir.Norm() == 0 {
 		return false

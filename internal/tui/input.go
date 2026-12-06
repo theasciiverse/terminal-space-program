@@ -68,6 +68,9 @@ type Keymap struct {
 	// the next burn, then drop to 1×. Selected Warp (WarpUp/WarpDown) is
 	// untouched; a manual warp keypress cancels Auto-Warp first.
 	AutoWarp key.Binding
+	// ApsisWarp (alt+g, 2026-11-03) is the key for NAVIGATION's » beside
+	// Ap / Pe: the nearer apsis, then the other, then off.
+	ApsisWarp key.Binding
 	// CancelWarp drops straight to 1× from any warp state — sets Selected
 	// Warp to 1× and disengages Auto-Warp if engaged.
 	CancelWarp key.Binding
@@ -81,7 +84,8 @@ type Keymap struct {
 	// PanReset (`g`, 2026-10-10) drops the Pan and keeps Focus and zoom;
 	// FocusReset moved from `g` to alt+g to make room (Jason: "there should
 	// be a reset key for the pan camera function ... make it g, move the
-	// reset to system view alt+g").
+	// reset to system view alt+g"), then to alt+s when alt+g became the
+	// apsis warp (Jason, 2026-11-03).
 	PanReset   key.Binding
 	SpawnCraft key.Binding // v0.8.1+: spawn a new craft. Replaced the v0.7.x PlanNode quick-plant default-node debug aid (m/Enter is the proper plant path).
 	// ClearNodes used to live on `N` (the case-collision partner of
@@ -99,6 +103,12 @@ type Keymap struct {
 	// "single keystroke for the natural last step of an ascent"
 	// shortcut, mirroring the v0.7.4 `I` plane-match planter.
 	PlanCircularize key.Binding
+	// PlanDeorbit (ADR 0066 decision 21) plants the retro node that stops the
+	// vessel on the targeted site.
+	PlanDeorbit key.Binding
+	// PlanDeorbitOnly (`B`, ADR 0067 P35) plants the same node as `N` and
+	// engages nothing: the hold is left alone and the burn fires itself.
+	PlanDeorbitOnly key.Binding
 	// PlanRendezvous (v0.10.2+) plants the recommended single-burn
 	// nudge that improves closest approach to the current craft
 	// target. Mirrors the H/I/C capital-letter plant-burn family;
@@ -129,6 +139,10 @@ type Keymap struct {
 	// throttle +/-1 % where Z / X step 10 %. Needs the terminal to send
 	// Option as Meta/Alt on macOS (see the F1 and controls.md note).
 	ThrottleUpFine      key.Binding
+	// SinkFasterFine / SinkSlowerFine: alt+q / alt+e are the fine (0.3 m/s)
+	// descent-rate steps under an engaged Site+, beside q / e's 1 m/s.
+	SinkFasterFine key.Binding
+	SinkSlowerFine key.Binding
 	ThrottleDownFine    key.Binding
 	AttitudePrograde    key.Binding
 	AttitudeRetrograde  key.Binding
@@ -211,6 +225,8 @@ type Keymap struct {
 	// place of the pre-v0.9 implicit body cursor. Cycle order:
 	// non-active sibling craft → bodies in current system → none.
 	CycleTarget key.Binding
+	// SurfaceMarks opens the `y` card (ADR 0066 decision 6).
+	SurfaceMarks key.Binding
 	ClearTarget key.Binding
 
 	// CycleNavMode (v0.9.3+): rotate the SAS reference frame through
@@ -356,6 +372,10 @@ type Keymap struct {
 	// Transient and unsaved; never hides the slim HUD column.
 	Declutter key.Binding
 
+	// Look (ADR 0072): flip how the map draws, dots and solid. The same key
+	// in every flight view (ADR 0052); the player's own, saved in settings.
+	Look key.Binding
+
 	// Inspect (ADR 0041 §3 / #346): step the on-demand identity
 	// highlight through everything the orbit map DREW this frame —
 	// vessels, ghosts, bodies, planted nodes, the closest-approach
@@ -418,7 +438,8 @@ func DefaultKeymap() Keymap {
 		NextSystem: key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "next system")),
 		WarpUp:     key.NewBinding(key.WithKeys("."), key.WithHelp(".", "warp up")),
 		WarpDown:   key.NewBinding(key.WithKeys(","), key.WithHelp(",", "warp down")),
-		AutoWarp:   key.NewBinding(key.WithKeys("G"), key.WithHelp("G", "auto-warp to next burn or launch window (30s lead; sets the window heading)")),
+		ApsisWarp:  key.NewBinding(key.WithKeys("alt+g"), key.WithHelp("alt+g", "warp to 30 s before the nearer apsis, then the other, then off")),
+		AutoWarp:   key.NewBinding(key.WithKeys("G"), key.WithHelp("G", "auto-warp to next burn, launch window or descent brake cue (30s lead; sets the window heading)")),
 		CancelWarp: key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "cancel warp — drop to 1× (cancels auto-warp)")),
 		// v0.9.1: dropped `space` from Pause; space is now Stage. `0`
 		// alone retains the pause binding (it never collided).
@@ -428,13 +449,15 @@ func DefaultKeymap() Keymap {
 		Back:            key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back")),
 		FocusNext:       key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "next focus")),
 		FocusPrev:       key.NewBinding(key.WithKeys("F"), key.WithHelp("F", "prev focus")),
-		FocusReset:      key.NewBinding(key.WithKeys("alt+g"), key.WithHelp("alt+g", "focus: system")),
+		FocusReset:      key.NewBinding(key.WithKeys("alt+s"), key.WithHelp("alt+s", "focus: system")),
 		PanReset:        key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "pan: back onto your focus")),
-		SpawnCraft:      key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "spawn vessel (sister copy of active)")),
+		SpawnCraft:      key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "open the spawn form (loadout / position / inclination)")),
 		ClearNodes:      key.NewBinding(), // v0.8.6: dropped — see ClearNodes field comment.
 		PlanTransfer:    key.NewBinding(key.WithKeys("H"), key.WithHelp("H", "plant transfer to selected body (plane-aware)")),
 		PlanIncl:        key.NewBinding(key.WithKeys("I"), key.WithHelp("I", "plant plane match (body / vessel / equatorial)")),
 		PlanCircularize: key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "plant circularize burn at next apoapsis")),
+		PlanDeorbit:     key.NewBinding(key.WithKeys("N"), key.WithHelp("N", "plant deorbit burn onto the targeted site")),
+		PlanDeorbitOnly: key.NewBinding(key.WithKeys("B"), key.WithHelp("B", "plant deorbit burn only (no hold, no autopilot)")),
 		PlanRendezvous:  key.NewBinding(key.WithKeys("K"), key.WithHelp("K", "plant rendezvous nudge to target vessel")),
 		Porkchop:        key.NewBinding(key.WithKeys("P"), key.WithHelp("P", "porkchop plot to target planet")),
 		Save:            key.NewBinding(key.WithKeys("f5"), key.WithHelp("F5", "quicksave")),
@@ -449,6 +472,8 @@ func DefaultKeymap() Keymap {
 		ThrottleDown:        key.NewBinding(key.WithKeys("X"), key.WithHelp("X", "throttle -10%")),
 		ThrottleUpFine:      key.NewBinding(key.WithKeys("alt+z", "alt+Z"), key.WithHelp("alt+z", "throttle +1%")),
 		ThrottleDownFine:    key.NewBinding(key.WithKeys("alt+x", "alt+X"), key.WithHelp("alt+x", "throttle -1%")),
+		SinkFasterFine:      key.NewBinding(key.WithKeys("alt+q"), key.WithHelp("alt+q", "Site+: sink 0.3 m/s faster")),
+		SinkSlowerFine:      key.NewBinding(key.WithKeys("alt+e"), key.WithHelp("alt+e", "Site+: sink 0.3 m/s slower")),
 		AttitudePrograde:    key.NewBinding(key.WithKeys("w"), key.WithHelp("w", "attitude: prograde")),
 		AttitudeRetrograde:  key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "attitude: retrograde")),
 		AttitudeNormalPlus:  key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "attitude: normal+")),
@@ -469,6 +494,7 @@ func DefaultKeymap() Keymap {
 		SetOrbitAltitude:    key.NewBinding(key.WithKeys("L"), key.WithHelp("L", "orbit altitude: raise or lower, again stops")),
 		TransferControl:     key.NewBinding(key.WithKeys("J"), key.WithHelp("J", "transfer control of a cross-player stack")),
 		CycleTarget:         key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "cycle target (body / vessel)")),
+		SurfaceMarks:        key.NewBinding(key.WithKeys("f3"), key.WithHelp("F3", "surface marks filter")),
 		ClearTarget:         key.NewBinding(key.WithKeys("T"), key.WithHelp("T", "clear target")),
 		CycleNavMode:        key.NewBinding(key.WithKeys(";"), key.WithHelp(";", "nav: surface / orbit / target")),
 		Stage:               key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "decouple bottom stage")),
@@ -497,6 +523,7 @@ func DefaultKeymap() Keymap {
 		JumpToLaunchView: key.NewBinding(key.WithKeys("V"), key.WithHelp("V", "launch/surface view — chase-cam on your active vessel (toggles)")),
 		ProximityView:    key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "proximity view — close-range picture of your target (toggles)")),
 		Declutter:        key.NewBinding(key.WithKeys("f2"), key.WithHelp("F2", "declutter (hide overlays)")),
+		Look:             key.NewBinding(key.WithKeys("f8"), key.WithHelp("F8", "look (dots / solid coarse / solid fine)")),
 		Inspect:          key.NewBinding(key.WithKeys("j"), key.WithHelp("j", "inspect: step identity highlight (esc exits)")),
 		InspectCommit:    key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "inspect: commit inspected entity as target")),
 		BossKey:          key.NewBinding(key.WithKeys("`"), key.WithHelp("`", "")),

@@ -107,6 +107,11 @@ func (w *World) mirrorTargetToActiveCraft() {
 		if c.Target != w.Target {
 			// ADR 0055: a lean across one port face means nothing on another.
 			c.PortPitchTrim, c.PortYawTrim = 0, 0
+			// ADR 0068 decision 5: a retarget drops the claim, and so does
+			// choosing another LZ (decision 6).
+			if c.LZClaim.N > 0 && (!(w.Target.Kind == TargetSite && w.Target.SiteID == c.LZClaim.SiteID && w.Target.GhostOwner == c.LZClaim.Owner) || c.Target.LZ != w.Target.LZ) {
+				c.LZClaim = spacecraft.LZClaim{}
+			}
 		}
 		c.Target = w.Target
 	}
@@ -348,6 +353,16 @@ func (w *World) TargetState() (orbital.Vec3State, bool) {
 			R: primaryPos.Add(c.State.R),
 			V: primaryV.Add(c.State.V),
 		}, true
+	case TargetSite:
+		// ADR 0066 decision 1: the landed integrator's own co-rotating state.
+		r, v, primary, ok := w.targetSiteState()
+		if !ok {
+			return orbital.Vec3State{}, false
+		}
+		return orbital.Vec3State{
+			R: w.BodyPosition(primary).Add(r),
+			V: w.bodyInertialVelocity(primary).Add(v),
+		}, true
 	case TargetGhost:
 		// v0.27 S6 (ADR 0034): a remote player's craft, resolved from
 		// the transient ghost slate — already evaluated at this world's
@@ -524,12 +539,23 @@ func (w *World) CraftInertialVelocity(c *spacecraft.Spacecraft) orbital.Vec3 {
 // in the active's frame. Cross-primary case: convert via inertial,
 // subtract the active primary's pose. v0.9.3+.
 func (w *World) TargetStateRelativeToActivePrimary() (rT, vT orbital.Vec3, ok bool) {
-	if w.Target.Kind != TargetCraft && w.Target.Kind != TargetGhost {
+	if w.Target.Kind != TargetCraft && w.Target.Kind != TargetGhost && w.Target.Kind != TargetSite {
 		return orbital.Vec3{}, orbital.Vec3{}, false
 	}
 	active := w.ActiveCraft()
 	if active == nil {
 		return orbital.Vec3{}, orbital.Vec3{}, false
+	}
+	if w.Target.Kind == TargetSite {
+		r, v, primary, ok := w.targetSiteState()
+		if !ok {
+			return orbital.Vec3{}, orbital.Vec3{}, false
+		}
+		if primary.ID == active.Primary.ID {
+			return r, v, true
+		}
+		return w.BodyPosition(primary).Add(r).Sub(w.BodyPosition(active.Primary)),
+			w.bodyInertialVelocity(primary).Add(v).Sub(w.bodyInertialVelocity(active.Primary)), true
 	}
 	// Ghost targets (v0.27 S6): the slate already holds the ghost's
 	// world-frame position at this world's sim-time, so rendezvous
@@ -694,6 +720,9 @@ func (w *World) TargetSharesActivePrimary() bool {
 	case TargetGhost:
 		_, primary, ok := w.ResolveTargetGhost()
 		return ok && primary.ID == c.Primary.ID
+	case TargetSite:
+		_, _, primary, ok := w.targetSiteState()
+		return ok && primary.ID == c.Primary.ID
 	default:
 		return false
 	}
@@ -843,6 +872,22 @@ func (w *World) TargetName() string {
 		if n, ok := w.DockedPartnerName(w.Target.CraftID); ok {
 			return n
 		}
+	case TargetSite:
+		if s, ok := w.targetSite(); ok {
+			if w.Target.GhostOwner != "" {
+				for _, p := range w.PartnerSites {
+					if p.Owner == s.Owner && p.ID == s.ID {
+						return p.Handle + ": " + s.Name
+					}
+				}
+			}
+			return s.Name
+		}
+		// F4: a vanished site still HOLDS the aim; same pending text as an unresolved ghost.
+		if h := w.GhostOwnerHandle(w.Target.GhostOwner); h != "" {
+			return h + "'s site (pending)"
+		}
+		return "pending target lock"
 	case TargetGhost:
 		if g, ok := w.ghostByRef(w.Target.GhostOwner, w.Target.CraftID); ok {
 			if g.Handle != "" {

@@ -66,6 +66,12 @@ type OrbitView struct {
 	cl      *widgets.Canvas
 	clStepM float64
 
+	// The landing view's OVERHEAD inset (ADR 0067 P17): ov is its canvas, ovAlong
+	// / ovAcross the ladder indexes it ranged to (-1 = re-range on the next frame).
+	ov                *widgets.Canvas
+	ovAlong, ovAcross int
+	ovRanged          bool
+
 	// baseScale is the auto-fit pixels-per-meter the Framing-Event fit
 	// last computed (FocusZoomRadius). userZoom is the player's manual
 	// `+`/`-` multiplier on top of it: the on-screen scale is
@@ -122,6 +128,13 @@ type OrbitView struct {
 	proxOwnSpriteShown    bool
 	proxTargetSpriteShown bool
 
+	// stopArc is this frame's powered-stop arc, set by the landing scene so
+	// the OVERHEAD inset reuses it instead of tracing the stop a second time
+	// (review-2 L6); stopArcFresh is false until the scene has drawn this frame.
+	stopArc      sim.LandingArc
+	stopArcOK    bool
+	stopArcFresh bool
+
 	// panOffset (ADR 0042, CONTEXT.md "Pan") is the player's ↑↓←→ view
 	// offset from the tracked Focus, in world units. Render adds it to
 	// FocusPosition() every frame — so the camera keeps tracking a moving
@@ -173,6 +186,10 @@ type OrbitView struct {
 	// burnColStart/End track the [»Burn] Auto-Warp button (v0.16 / ADR
 	// 0016), set alongside the others each Render.
 	burnColStart, burnColEnd int
+	// apsisBtns are NAVIGATION's [»] Ap / Pe warp buttons ([0] Ap, [1]
+	// Pe) as cell spans inside the box's Ap/Pe content row, set by the
+	// last buildNavigationBox; colEnd 0 means no button this frame.
+	apsisBtns [2]struct{ colStart, colEnd int }
 
 	// ascentTrend caches last-frame apoapsis for the active craft so
 	// the LAUNCH HUD can show a `(climbing)` / `(falling)` / `(steady)`
@@ -323,6 +340,11 @@ type OrbitView struct {
 	diskRasterCache         map[string]*diskRasterEntry
 	diskRasterCacheHits     int
 	diskRasterCacheComputes int
+	// linkedCache is the linked-now overlay's cell list per body (see
+	// orbit_disk_cache.go); …Hits / …Computes are test hooks.
+	linkedCache         map[string]*linkedEntry
+	linkedCacheHits     int
+	linkedCacheComputes int
 
 	// smallBodies lists the bodies drawn this frame at smallBodyMaxR dots or
 	// less, refilled every Render, so markers can step off them (GM Q2).
@@ -475,6 +497,20 @@ func NewOrbitView(th Theme) *OrbitView {
 // updates both screens' chip visibility.
 func (v *OrbitView) SetSettings(s settings.Settings) {
 	v.settings = s
+	// The map canvas follows the player's Look (ADR 0072); the launch view and
+	// the Proximity inset canvases read it at draw time.
+	v.canvas.SetLook(canvasLook(s))
+}
+
+// canvasLook is the canvas Look a player's setting asks for.
+func canvasLook(s settings.Settings) widgets.Look {
+	switch s.LookMode() {
+	case settings.LookSolidCoarse:
+		return widgets.LookSolidCoarse
+	case settings.LookSolidFine:
+		return widgets.LookSolidFine
+	}
+	return widgets.LookDots
 }
 
 // Settings returns the current per-Chip visibility preferences, so the
@@ -570,7 +606,9 @@ func (v *OrbitView) zoomMemoryFor(slot zoomMemoryKey) float64 {
 }
 
 func (v *OrbitView) setUserZoom(z float64) {
-	const minZoom, maxZoom = 1e-4, 1e4
+	// maxZoom 1e5 puts every rocky body at or under 21.5 m a cell (the LZ
+	// circle threshold, sim.LZCirclesOnMap): Earth is 106 m a cell at 1e4.
+	const minZoom, maxZoom = 1e-4, 1e5
 	if z < minZoom {
 		z = minZoom
 	}
@@ -897,37 +935,6 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 	// default-colored.
 	// See BodyPixelRadius for the size-tier logic.
 	canvasReach := v.canvas.Cols()*2 + v.canvas.Rows()*4
-	// v0.8.5: when the focused craft is landed (altitude ≤ 0) — or the
-	// focused body is its primary — cap the zoom so the body's
-	// projected radius stays within canvas reach. Above this cap the
-	// body's drawn disk (capped at canvasReach px) can no longer reach
-	// back from its off-canvas center to the craft's pixel position,
-	// leaving the landed craft floating in empty space. Clamping every
-	// frame is intentional — manual [+] past the cap is silently
-	// ignored so the surface contact stays visually consistent with
-	// the HUD altitude readout. Skipped when the focus is unrelated
-	// (system view or a different body) so an unrelated zoom-in isn't
-	// surprisingly capped.
-	if c := w.ActiveCraft(); c != nil && (c.Landed || c.Altitude() <= 0) {
-		focused := false
-		switch w.Focus.Kind {
-		case sim.FocusCraft:
-			focused = true
-		case sim.FocusBody:
-			if w.Focus.BodyIdx >= 0 && w.Focus.BodyIdx < len(sys.Bodies) &&
-				sys.Bodies[w.Focus.BodyIdx].ID == c.Primary.ID {
-				focused = true
-			}
-		}
-		if focused {
-			if r := c.Primary.RadiusMeters(); r > 0 {
-				maxScale := float64(canvasReach) / r
-				if v.canvas.Scale() > maxScale {
-					v.canvas.SetScale(maxScale)
-				}
-			}
-		}
-	}
 	scale := v.canvas.Scale()
 	// v0.9.6: the system's star radius, hoisted once for the
 	// per-body eclipse-cone test below. sol.json puts the star at
@@ -1063,7 +1070,14 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		// at default zoom. FillTexturedDiskTagged/FillColoredDiskTagged
 		// already no-op per off-canvas pixel, so skipping the whole
 		// call draws identically (nothing) while skipping the setup.
-		if v.canvas.DiskIntersectsCanvas(pos, r) {
+		// Past the textured disk's cap (v0.8.5 clamped the zoom there so a
+		// landed craft never floated off a shrunken disk) the ground is
+		// drawn at its true radius as a flat fill, clipped to the canvas
+		// row by row, so the surface stays under the craft and the LZ
+		// circles at any zoom.
+		if groundPx := b.RadiusMeters() * scale; groundPx > float64(canvasReach) {
+			v.canvas.FillGroundTagged(pos, groundPx, bodyTag)
+		} else if v.canvas.DiskIntersectsCanvas(pos, r) {
 			if tex := render.DiskShader(b, r, subLat, subLon, upX, upY, light, trueSizeDisk); tex != nil {
 				pxR := r
 				// #363: serve the cached raster grid on a quantized-key
@@ -1072,6 +1086,9 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 				v.canvas.FillTexturedDiskTagged(pos, r, func(dx, dy int) lipgloss.Color {
 					return cached(dx, dy, pxR)
 				}, bodyTag)
+				if pxR >= render.BodyTextureMinRadius && v.linkedNowWanted(w, b.ID) {
+					v.drawLinkedNow(w, b, pos, pxR, subLat, subLon, upX, upY)
+				}
 			} else {
 				v.canvas.FillColoredDiskTagged(pos, r, bodyTag)
 			}
@@ -1212,9 +1229,13 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 	// marker wins its cell; no camera re-fit (ADR 0021: drawn geometry
 	// never triggers a fit).
 	tgtGhost, _, ghostTargeted := w.ResolveTargetGhost()
+	v.drawSurfaceMarks(w, scale, canvasReach)
 	for _, g := range w.Ghosts {
 		ghostColor := lipgloss.Color(render.ColorDim)
 		isTarget := ghostTargeted && g.Owner == tgtGhost.Owner && g.CraftID == tgtGhost.CraftID
+		if g.Landed && !isTarget && v.landedGhostHidden(w, g, scale, canvasReach) {
+			continue
+		}
 		// Inspect (ADR 0041 §3): ghosts are the entities the ADR's
 		// "whose line is whose" diagnosis is really about — every ghost
 		// draws in the same ColorDim, so two other players are
@@ -1347,7 +1368,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		// SetCellOverlay covers a 2x4 sub-pixel cell, so a 5-px
 		// offset crosses the boundary regardless of velocity
 		// direction.
-		if c.ActiveBurn != nil || (c.ManualBurn != nil && c.EngineMode == spacecraft.EngineMain && c.EffectiveThrottle() > 0) {
+		if c.ActiveBurn != nil || (c.ManualBurn != nil && c.EngineMode != spacecraft.EngineRCS && c.EffectiveThrottle() > 0) {
 			vMag := c.State.V.Norm()
 			if vMag > 0 && scale > 0 {
 				vHat := c.State.V.Scale(1 / vMag)
@@ -1397,11 +1418,8 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 			}
 		}
 
-		// v0.8.2+: render non-active craft with their per-loadout
-		// glyph + color so each vessel reads distinctly even at
-		// small pixel sizes. The current-orbit ellipse renders in
-		// the craft's own color (dim when no Color is set, falling
-		// back to ColorDim — preserves pre-v0.8.2 behaviour).
+		// Non-active craft: per-loadout glyph, orbit and arrow in ColorDim
+		// (#1020, ADR 0041 d1); the active vessel keeps its own colour.
 		targetCraftIdx := -1
 		if _, idx, ok := w.ResolveTargetCraft(); ok {
 			targetCraftIdx = idx
@@ -1413,15 +1431,18 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 			otherPrimaryPos := w.BodyPosition(other.Primary)
 			otherPxR := mapBodyPixelRadius(other.Primary, false, scale, canvasReach)
 			otherInertial := otherPrimaryPos.Add(other.State.R)
+			if v.surfaceVesselHidden(w, i, other) {
+				continue
+			}
 			otherEl := orbital.ElementsFromState(other.State.R, other.State.V, other.Primary.GravitationalParameter())
 			// #375: same craftHasOrbit exclusion as the active vessel above
 			// — every other landed vessel on the map loses its needle too.
 			otherOrbitVisible := craftHasOrbit(other) && otherEl.A > 0 && !math.IsNaN(otherEl.A) && !math.IsInf(otherEl.A, 0) && otherEl.Apoapsis()*scale >= minOrbitPixels
 			isTarget := i == targetCraftIdx
+			// ADR 0041 d1 (#1020): a vessel you are not flying is solid
+			// dim, never its own colour (every catalogue vessel is the
+			// same yellow as your orbit).
 			otherColor := lipgloss.Color(render.ColorDim)
-			if other.Color != "" {
-				otherColor = lipgloss.Color(other.Color)
-			}
 			if isTarget {
 				// v0.9.3 polish: target's orbit + glyph render in the
 				// dedicated TARGET green so the player can pick out
@@ -1470,8 +1491,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 				if other.Glyph != "" {
 					if g := []rune(other.Glyph); len(g) > 0 {
 						// Pin the glyph color (see active-craft note below)
-						// so non-active vessels also keep their own color
-						// over a body disk.
+						// so non-active vessels keep it over a body disk.
 						v.canvas.SetCellOverlayColored(otherInertial, g[0], otherColor)
 					}
 				}
@@ -1733,7 +1753,10 @@ func (v *OrbitView) renderTitleBar(systemName string, w *sim.World, totalCols in
 	// corner (now home to the pinned VESSEL chip). It still says what the
 	// camera follows, a body or the whole system, not just your vessel.
 	parts := []string{systemName}
-	if fn := w.FocusName(); fn != "" {
+	// #1019: FocusCraft is the camera on the vessel you fly (it carries no
+	// craft index), and the title already names that vessel, so no focus:.
+	onActive := w.Focus.Kind == sim.FocusCraft && w.ActiveCraft() != nil
+	if fn := w.FocusName(); fn != "" && !onActive {
 		parts = append(parts, "focus: "+fn)
 	}
 	return v.flightTitleRow(w, totalCols, parts...)
@@ -2118,7 +2141,10 @@ type predictRenderData struct {
 }
 
 type predictMarker struct {
-	pos orbital.Vec3
+	// rel is the burn point relative to primary; the draw adds primary's
+	// live position so the cached marker rides the body (#911).
+	rel     orbital.Vec3
+	primary bodies.CelestialBody
 	tag widgets.CellTag
 }
 
@@ -2260,8 +2286,10 @@ func (v *OrbitView) computePredictedRender(w *sim.World) predictRenderData {
 		// orbit leg, so the glyph and the post-burn dashed orbit read as a
 		// matched pair. ADR 0020: a single Δ glyph, drawn at plot time;
 		// the per-leg colour rides on the tag.
+		rel, primary := w.NodePrimaryRelativePosition(n)
 		data.markers = append(data.markers, predictMarker{
-			pos: w.NodeInertialPosition(n),
+			rel:     rel,
+			primary: primary,
 			tag: widgets.CellTag{
 				Color:   render.ManeuverSegmentColor(i),
 				NodeIdx: i + 1, // 0 = none; planted node i is 1+i in the tag.
@@ -2343,6 +2371,7 @@ func (v *OrbitView) drawNodes(w *sim.World) {
 	data := v.cachedPredictedRender(w)
 
 	for _, m := range data.markers {
+		pos := w.BodyPosition(m.primary).Add(m.rel)
 		// Unified marker (ADR 0020): a single Δ glyph in the node's
 		// per-leg colour (the documented positional-colour exception),
 		// over a tagged pixel that carries NodeIdx so a click still
@@ -2357,18 +2386,18 @@ func (v *OrbitView) drawNodes(w *sim.World) {
 		nodeRef := InspectRef{Kind: InspectNode, NodeIdx: tag.NodeIdx}
 		if tag.NodeIdx > 0 {
 			tag.Owner = nodeRef.OwnerKey()
-			if _, _, onCanvas := v.canvas.Project(m.pos); onCanvas {
+			if _, _, onCanvas := v.canvas.Project(pos); onCanvas {
 				// A node is a plan, not a place to aim at — the Target
 				// slot has no node kind, so Enter refuses rather than
 				// pretending.
-				v.addInspectable(nodeRef, inspectNodeName(tag.NodeIdx), m.pos, false)
+				v.addInspectable(nodeRef, inspectNodeName(tag.NodeIdx), pos, false)
 			}
 		}
 		markerColor := tag.Color
 		if v.isInspected(nodeRef) {
 			markerColor = render.ColorInspect
 		}
-		v.drawMarkerClear(m.pos, render.MarkerManeuver, render.MarkerNominal, markerColor, tag)
+		v.drawMarkerClear(pos, render.MarkerManeuver, render.MarkerNominal, markerColor, tag)
 	}
 	v.plotPredictedLegs(w, data.legs)
 	// Snapshot the dashed legs so an imminent ignition can keep them visible
@@ -2637,8 +2666,8 @@ func (v *OrbitView) composeNavballOverlay(w *sim.World, canvasStr string, cCols,
 		return canvasStr
 	}
 	subLat, subLon := v.stickyNavballSubObserver(rawLat, rawLon)
-	disk := navballPanelDisk(g, w, subLat, subLon)
-	panel, boxes := v.buildNavballPanel(g, disk, w.NavMode, w.InstantSAS, w.RCSActive(), navballReadoutLabel(w))
+	disk := navballPanelDisk(g, w, subLat, subLon, canvasLook(v.settings))
+	panel, boxes := v.buildNavballPanel(g, disk, w.NavMode, w.InstantSAS, w.RCSActive(), v.navballNoseLine(w))
 	atCol := cCols - g.panelW
 	atRow := cRows - g.panelH - 1
 	lines := strings.Split(canvasStr, "\n")
@@ -2681,9 +2710,10 @@ func (v *OrbitView) ComposeNavballOverlay(w *sim.World, canvasStr string, cCols,
 // batched-review follow-up: NextClosestApproach(Positions) Kepler-
 // propagates the same pseudo-orbit if fed a landed target's state) —
 // gates on this instead of re-deriving "is this real" from Landed each
-// time. Ghosts (internal/relay/ghosts.go) never carry Landed=true
-// (skipped at the source), so this predicate only ever fires false for
-// local and target craft, never for a relayed ghost.
+// time. A relayed ghost can be landed too (ADR 0066): it carries
+// Ghost.Landed rather than a Spacecraft, so the ghost readers (TARGET's
+// targetGhostCells, the Proximity and K guards) test that field instead of
+// calling this.
 func craftHasOrbit(c *spacecraft.Spacecraft) bool {
 	return c != nil && !c.Landed
 }
