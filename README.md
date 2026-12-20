@@ -1,12 +1,8 @@
-> **Play it with Asciiverse.** With [av](https://asciiverse.sh), the Asciiverse
-> client:
->
-> ```
-> av install terminal-space-program
-> av play terminal-space-program
-> ```
->
-> The original README follows.
+<p align="center"><a href="https://asciiverse.sh"><img src="https://asciiverse.sh/img/logo.png" alt="Asciiverse: where text comes alive" width="396"></a></p>
+
+> Part of [Asciiverse](https://asciiverse.sh), a free collection of over 400 terminal games and programs, old and new, installed and launched by one small client, [av](https://asciiverse.sh/get-av.html). To play this one: `av install terminal-space-program`
+
+The original README follows.
 
 <a href="https://www.buymeacoffee.com/jasonfen"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="24" width="85"></a>
 
