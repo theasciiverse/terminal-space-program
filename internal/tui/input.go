@@ -366,6 +366,11 @@ type Keymap struct {
 	// return before the global switch, so they never collide.
 	ProximityView key.Binding
 
+	// ChaseView (ADR 0080 decision 5): toggling jump into and out of the
+	// perspective scene behind and above the active vessel. F4 for now; on the
+	// session roster, its own screen, F4 restarts the server.
+	ChaseView key.Binding
+
 	// Declutter (v0.13+, ADR 0010): toggle the momentary "hide all
 	// overlays" view — suppresses every Chip and the navball to expose a
 	// clean orbit map. F2 matches the KSP "toggle UI" convention.
@@ -375,6 +380,11 @@ type Keymap struct {
 	// Look (ADR 0072): flip how the map draws, dots and solid. The same key
 	// in every flight view (ADR 0052); the player's own, saved in settings.
 	Look key.Binding
+	// Ground steps the solid looks' ground pictures (F6, ADR 0080 decision 9).
+	Ground key.Binding
+	// Coverage: the coverage tint's now / over a lap / off cycle (the F3
+	// card's `c` row) without opening the card.
+	Coverage key.Binding
 
 	// Inspect (ADR 0041 §3 / #346): step the on-demand identity
 	// highlight through everything the orbit map DREW this frame —
@@ -463,7 +473,7 @@ func DefaultKeymap() Keymap {
 		Save:            key.NewBinding(key.WithKeys("f5"), key.WithHelp("F5", "quicksave")),
 		Load:            key.NewBinding(key.WithKeys("f9"), key.WithHelp("F9", "quickload")),
 		RefinePlan:      key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "refine plan (re-Lambert arrival)")),
-		CycleView:       key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "cycle view (Tilted / Top / Right / Bottom / Left / Orbit-flat)")),
+		CycleView:       key.NewBinding(key.WithKeys("v"), key.WithHelp("v", "cycle view (Follow / Tilted / Top / Right / Bottom / Left / Orbit-flat)")),
 
 		ThrottleFull:        key.NewBinding(key.WithKeys("z"), key.WithHelp("z", "throttle 100%")),
 		ThrottleCut:         key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "throttle 0% / cut burn")),
@@ -491,7 +501,7 @@ func DefaultKeymap() Keymap {
 		ReArmDock:           key.NewBinding(key.WithKeys(screens.ReArmKeyLabel), key.WithHelp(screens.ReArmKeyLabel, "re-arm docking (clear the local re-arm latch)")),
 		Transpose:           key.NewBinding(key.WithKeys("D"), key.WithHelp("D", "transpose (SM → firing core, LM → nose payload)")),
 		Deploy:              key.NewBinding(key.WithKeys("Y"), key.WithHelp("Y", "deploy top payload (keep carrier)")),
-		SetOrbitAltitude:    key.NewBinding(key.WithKeys("L"), key.WithHelp("L", "orbit altitude: raise or lower, again stops")),
+		SetOrbitAltitude:    key.NewBinding(key.WithKeys("L"), key.WithHelp("L", "orbit altitude, or comsat spacing on an ordinary engine")),
 		TransferControl:     key.NewBinding(key.WithKeys("J"), key.WithHelp("J", "transfer control of a cross-player stack")),
 		CycleTarget:         key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "cycle target (body / vessel)")),
 		SurfaceMarks:        key.NewBinding(key.WithKeys("f3"), key.WithHelp("F3", "surface marks filter")),
@@ -517,13 +527,16 @@ func DefaultKeymap() Keymap {
 		ToggleInstantSAS: key.NewBinding(key.WithKeys("k"), key.WithHelp("k", "SAS model: slew / instant (MANUAL/AUTO)")),
 		TiltUp:           key.NewBinding(key.WithKeys(">"), key.WithHelp(">", "tilt +5° (ViewTilted)")),
 		TiltDown:         key.NewBinding(key.WithKeys("<"), key.WithHelp("<", "tilt -5° (ViewTilted)")),
-		YawLeft:          key.NewBinding(key.WithKeys("{"), key.WithHelp("{", "yaw -5° (ViewTilted)")),
-		YawRight:         key.NewBinding(key.WithKeys("}"), key.WithHelp("}", "yaw +5° (ViewTilted)")),
+		YawLeft:          key.NewBinding(key.WithKeys("{"), key.WithHelp("{", "yaw -5° (Follow, ViewTilted)")),
+		YawRight:         key.NewBinding(key.WithKeys("}"), key.WithHelp("}", "yaw +5° (Follow, ViewTilted)")),
 		EndFlight:        key.NewBinding(key.WithKeys("E"), key.WithHelp("E", "end flight (Crashed vessel)")),
 		JumpToLaunchView: key.NewBinding(key.WithKeys("V"), key.WithHelp("V", "launch/surface view — chase-cam on your active vessel (toggles)")),
 		ProximityView:    key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "proximity view — close-range picture of your target (toggles)")),
+		ChaseView:        key.NewBinding(key.WithKeys("f4"), key.WithHelp("F4", "chase view (toggles)")),
 		Declutter:        key.NewBinding(key.WithKeys("f2"), key.WithHelp("F2", "declutter (hide overlays)")),
 		Look:             key.NewBinding(key.WithKeys("f8"), key.WithHelp("F8", "look (dots / solid coarse / solid fine)")),
+		Ground:           key.NewBinding(key.WithKeys("f6"), key.WithHelp("F6", "ground (clouds and relief / relief / clouds / neither)")),
+		Coverage:         key.NewBinding(key.WithKeys("f7"), key.WithHelp("F7", "coverage tint (now / over a lap / off)")),
 		Inspect:          key.NewBinding(key.WithKeys("j"), key.WithHelp("j", "inspect: step identity highlight (esc exits)")),
 		InspectCommit:    key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "inspect: commit inspected entity as target")),
 		BossKey:          key.NewBinding(key.WithKeys("`"), key.WithHelp("`", "")),

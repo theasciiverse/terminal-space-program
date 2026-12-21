@@ -138,7 +138,7 @@ func (w *World) RecoveryLZNear(bodyID string, latDeg, lonDeg float64, need int) 
 	}
 	best, bestD := Site{}, RecoveryLZMaxM
 	for _, s := range w.AllSites() {
-		if s.Body != b.EnglishName || s.System != sys.Name || s.Kind == SiteWreck || s.Owner != "" {
+		if s.Body != b.EnglishName || s.System != sys.Name || s.Kind == SiteWreck || s.Kind == SiteFix || s.Owner != "" {
 			continue
 		}
 		if d := HaversineM(latDeg, lonDeg, s.LatDeg, s.LonDeg, b.RadiusMeters()); d <= bestD {
@@ -598,14 +598,15 @@ func (w *World) recoverySlackAuto(c *spacecraft.Spacecraft, fuel float64, rt *re
 // reserve is moved out of the tank (Stage.HoldReserve) so the engine reads dry;
 // `space` still drops the stage and the drop gives it back.
 func (w *World) recoveryCutoff(c *spacecraft.Spacecraft, simDelta time.Duration) {
-	if len(c.Stages) == 0 || c.Stages[0].RecoverMode == spacecraft.RecoverNone || c.Landed || c.Crashed || c.ManualBurn == nil || c.Landing.Owns() {
-		return // Owns: a dropped stage flying its own landing is not on its climb (#1041)
+	if len(c.Stages) == 0 || c.Stages[0].RecoverMode == spacecraft.RecoverNone || c.Landed || c.Crashed || c.ManualBurn == nil || c.Landing.Owns() || c.Role == spacecraft.RoleJettisonedStage {
+		return // a dropped stage is off its climb, flown by the autopilot (#1041) or by hand (#1069)
 	}
 	st := &c.Stages[0]
 	if st.FuelMass <= 0 || st.Thrust <= 0 || st.Isp <= 0 || (len(c.DecouplePlan) > 0 && c.DecouplePlan[0] > 1) {
 		return
 	}
 	if site, ok := w.siteByID(st.RecoverSiteID); ok && w.freeLZs(site) < StageHalves(*st) {
+		w.noWayHomeFlash(c, w.recoveryRTFor(c), &NoFreeLZError{Site: site.Name}) // said on the climb, not first at the drop (#1088)
 		return // R2: the LZs filled since the pad; a held reserve would buy a refused drop
 	}
 	rt := w.recoveryRTFor(c)

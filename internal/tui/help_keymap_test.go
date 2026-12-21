@@ -33,24 +33,49 @@ func TestControlsDocNamesBatchRow(t *testing.T) {
 		"a released batch is one row (its nearest member)",
 		// ADR 0066 S2: the target menu rows and the quick start.
 		"| `t` / `T` | Open the target menu / clear your target. The menu lists VESSELS, SITES on this body, PARTNERS and BODIES",
+		"| `/` (target menu) | Find: opens a find line in the title, `TARGET  find: sou▏`.",
+		"`.` and `,` still warp while it is open.",
+		"| `p` (target menu) | Point: opens `point: ▏`;",
 		"| `r` / `d` (target menu) |",
 		"| `+` / `-` (target menu) | On a flag you own: `+` adds an LZ (nine at most)",
 		"| `←` / `→` (target menu) | On a site with more than one LZ: choose which, `auto` then `LZ-1` up.",
 		// ADR 0066 S3: the y card and the flag and wreck markers.
-		"| `F3` | **Surface marks** card: show or hide landed vessels (`v`), flags (`f`), wrecks (`w`), ships (`s`), partners' marks (`p`) and coverage now (`c`)",
+		"| `F3` | **Surface marks** card: show or hide landed vessels (`v`), flags (`f`), wrecks (`w`), ships (`s`), points `⚐` (`o`), partners' marks (`p`) and coverage now (`c`, which cycles now, over a lap, off)",
 		"| `▬` | a drone ship, coloured like a flag (`F3` hides them) |",
+		"| `⚐` | a point: shipped, or yours from `p` in the target menu (`F3` hides them) |",
 		"| `⚑` | a flag: where a vessel touched down",
+		"| `i` | Body info screen, opening on the body you are in the SOI of. There `←`/`→` step the body (`h`/`l` too); flight keys do nothing there or on the mission ladder |",
 		"| `☠` | a wreck: where a vessel crashed",
+		"| `⊗` | impact: where a path meets the ground, on the map and in the surface view; the path stops there |",
+		"| `dim / red` | a dimmed marker is on the path without your burn; a red ⊗ (surface view) is a fall the stop burn cannot arrest |",
 		// ADR 0066 S9: the COVERAGE notice follows the target; the overlay row.
 		"| `COVERAGE` | The notice for the site or landed vessel you aimed at, or for the lunar coverage rung",
-		"tinted green where the ground is linked this instant (`F3` `c` switches it off)",
+		"tinted green where the ground is linked this instant (`F7` or `F3` `c` switches it off)",
+		"| `F7` | Coverage tint: cycles the green tint on the body your `COVERAGE` notice is about (with no notice up, the body you are at, if relays and no ground station cover it) through now",
 		"Press `t` twice to target the Moon",
 		"| `eng:` | ENGINE's TWR row, during the landing burn: engines lit of the stage's nine, `3/9` (`1/9` on a one-engine landing) |",
 		"| `DRY T-` | ENGINE's badge on a stage with a ship set while no landing works on the climb: time to an empty tank |",
 		"`DRY T-` to an empty tank while no landing works",
 		"(`DRY T-` instead while no landing works)",
-		"| `➤` | your vessel, in yellow (or your theme's craftmarker colour); other vessels and ghosts dim grey |",
+		"| `➤` | your vessel in a cross, blinking your orbit's yellow and pink; other vessels and ghosts dim grey |",
+		"| `>` / `<` | Tilt the view up / down in 5° steps: in Follow, the camera's angle above your orbit (35° to start, 0° looks straight down at the ground, 90° straight down on the orbit, below 0° up from under it to -90°); in Tilted, the 3D tilt. Camera only: a missed shift can move the view, never the vessel |",
+		"| `F4` | **Chase view**: a camera behind and above your vessel, looking where it is going",
+		"`{` `}` swing the camera round the vessel, `>` `<` move it higher and lower, `+` `-` closer and farther",
 		"| `recover:` ship auto | Falcon Heavy core's default: starts 250 km out, then stays under the core's fall until the cutoff; `Enter` types a km |",
+		"| `↑` / `↓` | On VESSEL TYPE: the vessel above / below; on the other fields: previous / next field |",
+		"| `/` | On VESSEL TYPE: type to find a vessel by name; `↑` / `↓` walk the matches, `Enter` keeps the pick, `Esc` clears |",
+		"Never parts docked vessels (`U` does): there it does nothing, says nothing, and the box shows no `[space]`; a docked vessel's own stages still drop |",
+		"has a second row, `S-IVB only`, that releases the S-IVB by itself",
+		"On a stack shared with a friend the same list opens",
+		// ADR 0074 part 10: ports as ends, the title count, the picture, the save.
+		"The Gateway's HALO has four, named axial 1",
+		"keeps every port that is still free",
+		"`Gateway-1 +3 docked`",
+		"every open port of the target is ringed and named",
+		"and a save keeps it (schema 26)",
+		"a friend's station is drawn with its side visitors as plain",
+		"| `→` / `←` (target menu) | On a vessel with several ports (an arrow `▷`): `→` shows its ports under it, `←` folds them.",
+		"`enter` on a port aims there, even if another is closer; `enter` on the vessel aims at the open port nearest your nose.",
 		"| `recover:` heavy | Falcon Heavy: boosters set to recover, the core holds 60 % (auto) until BECO; moving the core throttle ends it |",
 	} {
 		if !strings.Contains(string(doc), want) {
@@ -96,7 +121,7 @@ func TestControlsDocUndockRowsAreCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"| `U` | Undock the newest seam", "0.05 m/s relative, shared by mass", "opening\n  at 0.05 m/s. The pair cannot re-dock until it clears 5 m"} {
+	for _, want := range []string{"| `U` | Undock a docked vessel: a list opens (also with only two joined)", "0.05 m/s relative, shared by mass", "opening\n  at 0.05 m/s. The pair cannot re-dock until it clears 5 m"} {
 		if !strings.Contains(string(doc), want) {
 			t.Errorf("docs/controls.md lacks %q", want)
 		}
@@ -157,6 +182,27 @@ func TestControlsDocNamesLookRow(t *testing.T) {
 	for _, want := range []string{"| `F8` | Look:", "solid coarse", "solid fine", "Your own", "hulls", "navball", "press `F8` again", "Cascadia Mono"} {
 		if !strings.Contains(row, want) {
 			t.Errorf("docs/controls.md F8 row lacks %q", want)
+		}
+	}
+}
+
+// TestControlsDocNamesGroundRow (ADR 0080 decision 9): the F6 row names the
+// four steps, that the pattern is not one, and that the choice is the
+// player's own. A new controls.md row gets its own pin, scoped to the row.
+func TestControlsDocNamesGroundRow(t *testing.T) {
+	doc, err := os.ReadFile("../../docs/controls.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := ""
+	for _, ln := range strings.Split(string(doc), "\n") {
+		if strings.HasPrefix(ln, "| `F6` |") {
+			row = ln
+		}
+	}
+	for _, want := range []string{"| `F6` | Ground:", "clouds and relief", "relief only", "clouds only", "neither", "pattern", "always shows", "Your own"} {
+		if !strings.Contains(row, want) {
+			t.Errorf("docs/controls.md F6 row lacks %q", want)
 		}
 	}
 }

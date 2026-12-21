@@ -33,6 +33,14 @@ func TestSettingsRenderListsEveryChip(t *testing.T) {
 			t.Errorf("Render is missing gameplay toggle %q", label)
 		}
 	}
+	// Coverage has three steps (ADR 0078 decision 5): now and over a lap both read ticked.
+	p := settings.Default()
+	for _, want := range []string{"[x] Coverage now", "[x] Coverage over a lap", "[ ] Coverage now"} {
+		if out := s.Render(p, 80, 0); !strings.Contains(out, want) {
+			t.Errorf("coverage step: want %q in the CHIPS box", want)
+		}
+		p.CycleCoverage()
+	}
 }
 
 // A disabled Chip renders an empty box; the rest stay checked.
@@ -72,12 +80,16 @@ func TestSettingsCursorNavigation(t *testing.T) {
 		t.Errorf("toggle at row 0 = %q, want %q", c, settings.AllChips[0])
 	}
 
-	// up wraps from row 0 to the last row, now the Look row (ADR 0072);
-	// one more up is the Empty readings row (ADR 0051 W6), then the
-	// recording window, then the autosave-interval row.
+	// up wraps from row 0 to the last row, now the Ground row (ADR 0080);
+	// one more up is the Look row (ADR 0072), then Empty readings (ADR 0051
+	// W6), then the recording window, then the autosave-interval row.
+	s.HandleKey("up")
+	if a, _ := s.HandleKey(" "); a != SettingsActionCycleGround {
+		t.Errorf("up-wrap toggle action = %v, want CycleGround (last row)", a)
+	}
 	s.HandleKey("up")
 	if a, _ := s.HandleKey(" "); a != SettingsActionCycleLook {
-		t.Errorf("up-wrap toggle action = %v, want CycleLook (last row)", a)
+		t.Errorf("up toggle action = %v, want CycleLook", a)
 	}
 	s.HandleKey("up")
 	if a, _ := s.HandleKey(" "); a != SettingsActionCycleEmptyReadings {

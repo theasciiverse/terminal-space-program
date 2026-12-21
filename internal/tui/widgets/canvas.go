@@ -78,6 +78,25 @@ type CellTag struct {
 	// wavy line (Jason 2026-10-10: "a strange light blue line that renders
 	// in a wavy shape"; it was the CommNet beam crossing the planet).
 	Sparse bool
+	// Joint marks the thin line a dock seam draws: its colour wins every cell
+	// it touches, so a joint narrower than a cell is not outvoted by the hull
+	// dots beside it (the joint showed on one side of a station and not the
+	// other, by where the cell grid fell).
+	Joint bool
+	// OwnLine marks the player's own current orbit (#1077). In the solid looks
+	// its near-side ink stays solid blocks where it leaves a body's disc,
+	// instead of turning into braille dots, and no ring or dotted ink takes a
+	// pixel from it. The dots look ignores it.
+	OwnLine bool
+	// Under marks a line drawn beneath your own orbit: another vessel's dim
+	// orbit never takes an OwnLine pixel, in any look, so a spent stage left
+	// in your orbit doesn't turn your line grey.
+	Under bool
+	// Yield is the pixel half of Under: the line never takes a pixel your own
+	// orbit already holds, but a cell it shares with your orbit is still
+	// decided by the vote. A targeted vessel's green orbit uses it, so a
+	// nearby orbit of a different shape keeps its colour.
+	Yield bool
 	// OwnerTied is a HitAt OUTPUT only — never set by a drawer, and
 	// ignored on any tag passed into a draw helper. It reports that two
 	// or more owners inked the same number of the cell's pixels, so the
@@ -208,6 +227,9 @@ type Canvas struct {
 	// the uncoloured fast path and today's exact bytes).
 	cellBG []lipgloss.Color
 	hasBG  bool
+	// cellTint marks the cellBG entries set by SetCellTint, row-major like
+	// cellBG; nil when this frame set none.
+	cellTint []bool
 
 	// curveCache memoizes a drawn orbit LINE's flattened+projected pixel
 	// list (#367), the same predict-on-change discipline diskRasterCache
@@ -297,7 +319,7 @@ func (c *Canvas) Resize(cols, rows int) {
 	c.pixelTags.ensureSize(c.pxW, c.pxH)
 	c.dc.resize(cols, rows)
 	if len(c.cellBG) != c.cols*c.rows {
-		c.cellBG, c.hasBG = nil, false
+		c.cellBG, c.hasBG, c.cellTint = nil, false, nil
 	}
 }
 
@@ -311,6 +333,7 @@ func (c *Canvas) Clear() {
 	if c.hasBG {
 		clear(c.cellBG)
 		c.hasBG = false
+		c.cellTint = nil
 	}
 }
 
@@ -328,6 +351,20 @@ func (c *Canvas) SetCellBackground(col, row int, color lipgloss.Color) {
 	if color != "" {
 		c.hasBG = true
 	}
+}
+
+// SetCellTint is SetCellBackground for a light cast on a body (the coverage
+// tint): in a solid look, where a body's block covers the cell's background,
+// the tint lifts the body's colours instead (render.Add).
+func (c *Canvas) SetCellTint(col, row int, color lipgloss.Color) {
+	if col < 0 || row < 0 || col >= c.cols || row >= c.rows {
+		return
+	}
+	c.SetCellBackground(col, row, color)
+	if c.cellTint == nil {
+		c.cellTint = make([]bool, c.cols*c.rows)
+	}
+	c.cellTint[row*c.cols+col] = color != ""
 }
 
 // CellBackground is the background colour set on (col, row), "" when none.
@@ -367,12 +404,22 @@ func (c *Canvas) SetCellOverlay(w orbital.Vec3, glyph rune) {
 // flips to Earth-blue while passing in front of Earth. Pinning keeps
 // vessel glyphs in their own color regardless of what's behind them.
 func (c *Canvas) SetCellOverlayColored(w orbital.Vec3, glyph rune, color lipgloss.TerminalColor) {
+	c.SetCellOverlayOffsetColored(w, 0, 0, glyph, color, false)
+}
+
+// SetCellOverlayOffsetColored is SetCellOverlayColored in the cell dCol
+// columns and dRow rows from the one w falls in (the vessel cross's arms).
+// With keep set, a cell that already holds an overlay keeps it.
+func (c *Canvas) SetCellOverlayOffsetColored(w orbital.Vec3, dCol, dRow int, glyph rune, color lipgloss.TerminalColor, keep bool) {
 	px, py, ok := c.Project(w)
 	if !ok {
 		return
 	}
-	cellX, cellY := px/2, py/4
+	cellX, cellY := px/2+dCol, py/4+dRow
 	if cellX < 0 || cellX >= c.cols || cellY < 0 || cellY >= c.rows {
+		return
+	}
+	if _, taken := c.cellOverlays[[2]int{cellX, cellY}]; keep && taken {
 		return
 	}
 	if c.cellOverlays == nil {
@@ -545,6 +592,7 @@ func (c *Canvas) FillColoredDiskTagged(center orbital.Vec3, pxRadius int, tag Ce
 // cap; the horizon is the disk's true edge.
 func (c *Canvas) FillGroundTagged(center orbital.Vec3, pxRadius float64, tag CellTag) {
 	cx, cy, _ := c.Project(center)
+	pen := c.pixelTags.areaPen(tag)
 	for py := 0; py < c.pxH; py++ {
 		dy := float64(py - cy)
 		if dy > pxRadius || dy < -pxRadius {
@@ -555,8 +603,75 @@ func (c *Canvas) FillGroundTagged(center orbital.Vec3, pxRadius float64, tag Cel
 		x1 := math.Min(float64(c.pxW-1), math.Floor(float64(cx)+half))
 		for px := int(x0); px <= int(x1); px++ {
 			c.dc.Set(px, py)
-			c.pixelTags.setArea(px, py, tag)
+			pen.put(px, py)
 		}
+	}
+}
+
+// groundBlock is the lattice step, in pixels, of FillGroundTexturedTagged.
+const groundBlock = 16
+
+// FillGroundTexturedTagged is FillGroundTagged with a colour per pixel: texture
+// gets the pixel's offset from the disk centre. The solid looks use it (#1102);
+// dots keeps the flat FillGroundTagged.
+//
+// Evaluating the texture per pixel cost ~10x the flat fill (coastline polygon
+// tests), so the canvas is cut into groundBlock-pixel blocks: a block whose four
+// corners lie inside the disk and agree on a colour is filled with it, any other
+// block is evaluated per pixel.
+// shortcut: a feature smaller than a block that touches no corner is missed;
+// the ground at this zoom is metres to kilometres wide, so none exist yet
+// (#1107 is the detail issue), and the check goes per-pixel if one ever does.
+func (c *Canvas) FillGroundTexturedTagged(center orbital.Vec3, pxRadius float64, tag CellTag, texture func(dx, dy int) lipgloss.Color) {
+	cx, cy, _ := c.Project(center)
+	r2 := pxRadius * pxRadius
+	c.FillShadedTagged(tag, func(px, py int) lipgloss.Color {
+		dx, dy := px-cx, py-cy
+		if float64(dx)*float64(dx)+float64(dy)*float64(dy) > r2 {
+			return ""
+		}
+		return texture(dx, dy)
+	})
+}
+
+// FillShadedTagged fills the dots shade has a colour for ("" for none). Only the
+// colour of tag changes from dot to dot. Blocks go as FillGroundTexturedTagged
+// says, so an edge must be near enough straight across one.
+func (c *Canvas) FillShadedTagged(tag CellTag, shade func(px, py int) lipgloss.Color) {
+	nx := c.pxW/groundBlock + 2
+	// Two lattice rows of corners, reused as the blocks walk down the canvas.
+	top := make([]lipgloss.Color, nx)
+	bot := make([]lipgloss.Color, nx)
+	pen := c.pixelTags.areaPen(tag)
+	for j := 0; j*groundBlock < c.pxH; j++ {
+		for i := 0; i < nx; i++ {
+			if j == 0 {
+				top[i] = shade(i*groundBlock, 0)
+			}
+			bot[i] = shade(i*groundBlock, (j+1)*groundBlock)
+		}
+		py0, py1 := j*groundBlock, min((j+1)*groundBlock, c.pxH)
+		for i := 0; i*groundBlock < c.pxW; i++ {
+			px0, px1 := i*groundBlock, min((i+1)*groundBlock, c.pxW)
+			uniform := top[i] != "" && top[i] == top[i+1] && top[i] == bot[i] && top[i] == bot[i+1]
+			if uniform {
+				pen.setColor(top[i])
+			}
+			for py := py0; py < py1; py++ {
+				for px := px0; px < px1; px++ {
+					if !uniform {
+						col := shade(px, py)
+						if col == "" {
+							continue
+						}
+						pen.setColor(col)
+					}
+					c.dc.Set(px, py)
+					pen.put(px, py)
+				}
+			}
+		}
+		top, bot = bot, top
 	}
 }
 
@@ -577,6 +692,7 @@ func (c *Canvas) FillTexturedDiskTagged(center orbital.Vec3, pxRadius int, textu
 	// this loop used to go through was removed in #367 after
 	// re-benchmarking within noise.
 	r2 := pxRadius * pxRadius
+	pen := c.pixelTags.areaPen(tag)
 	for dy := -pxRadius; dy <= pxRadius; dy++ {
 		for dx := -pxRadius; dx <= pxRadius; dx++ {
 			if dx*dx+dy*dy > r2 {
@@ -587,11 +703,20 @@ func (c *Canvas) FillTexturedDiskTagged(center orbital.Vec3, pxRadius int, textu
 				continue
 			}
 			c.dc.Set(px, py)
-			t := tag
-			t.Color = texture(dx, dy)
-			c.pixelTags.setArea(px, py, t)
+			pen.setColor(texture(dx, dy))
+			pen.put(px, py)
 		}
 	}
+}
+
+// SetAreaDot lights one dot of a filled area the caller shades dot by dot (a
+// turned hull). Dots off the canvas are dropped.
+func (c *Canvas) SetAreaDot(px, py int, tag CellTag) {
+	if px < 0 || py < 0 || px >= c.pxW || py >= c.pxH {
+		return
+	}
+	c.dc.Set(px, py)
+	c.pixelTags.setArea(px, py, tag)
 }
 
 // RingColoredOutline mirrors RingOutline but tags every set pixel
@@ -848,27 +973,25 @@ func (c *Canvas) FillHorizonBands(center orbital.Vec3, radius float64, ground, s
 		if dx2 > pxR2 {
 			continue // this column never reaches the sphere's edge
 		}
-		edge := float64(cy) - math.Sqrt(pxR2-dx2) // topmost "ground" row here
+		edge := float64(cy) - math.Sqrt(pxR2-dx2)
 
-		row := edge
-		for _, band := range ground {
+		// The last band runs on through the cell FillHorizonBackdrop gives to
+		// the sky, so no sky shows under it.
+		py, skyEnd := int(math.Round(edge)), horizonSkyRows(px/2, cx, cy, pxR2)*4
+		for n, band := range ground {
 			tag := CellTag{Color: band.Color, Backdrop: true}
-			for i := 0; i < band.Rows; i++ {
-				py := int(math.Round(row))
-				row++
-				if py < 0 || py >= c.pxH {
-					continue
+			for i := 0; i < band.Rows || n == len(ground)-1 && py < skyEnd; i++ {
+				if dy := float64(py - cy); py >= 0 && py < c.pxH && (dy <= 0 || dy*dy <= pxR2) {
+					c.dc.Set(px, py)
+					c.pixelTags.setArea(px, py, tag)
 				}
-				dy := float64(py) - float64(cy)
-				if dy*dy > pxR2 {
-					continue
+				if py++; py >= c.pxH {
+					break
 				}
-				c.dc.Set(px, py)
-				c.pixelTags.setArea(px, py, tag)
 			}
 		}
 
-		row = edge - 1
+		row := edge - 1
 		for _, band := range sky {
 			tag := CellTag{Color: band.Color, Backdrop: true}
 			for i := 0; i < band.Rows; i++ {
@@ -884,6 +1007,19 @@ func (c *Canvas) FillHorizonBands(center orbital.Vec3, radius float64, ground, s
 	}
 }
 
+// horizonSkyRows is how many cell rows of a cell column show any sky above the
+// horizon of a sphere at (cx, cy), radius squared pxR2: rows 0 to n-1, the last
+// of them possibly part ground. FillHorizonBackdrop gives those cells the sky
+// behind their dots and FillHorizonBands inks the ground part.
+func horizonSkyRows(col, cx, cy int, pxR2 float64) int {
+	top := math.MinInt // the lower of the column's two edges: its first ground dot
+	for px := 2 * col; px < 2*col+2; px++ {
+		dx := float64(px - cx)
+		top = max(top, int(math.Round(float64(cy)-math.Sqrt(max(0, pxR2-dx*dx)))))
+	}
+	return int(math.Ceil(float64(top) / 4))
+}
+
 // FillHorizonBackdrop tints the whole canvas as a background layer: ground
 // from the sphere's horizon down to the bottom of the canvas (and only
 // inside its projected disk), sky from the horizon up to the TOP of the
@@ -892,8 +1028,11 @@ func (c *Canvas) FillHorizonBands(center orbital.Vec3, radius float64, ground, s
 //
 // The horizon is the sphere's upper edge in each column, exactly the edge
 // FillHorizonBands walks, so it is flat for a low camera and curves for a
-// high one. A cell takes the ground colour when its pixel-centre row sits at
-// or below that edge, otherwise the sky. skyRamp runs from the horizon
+// high one. A cell takes the ground colour when its centre is on the sphere's
+// disk, so a camera zoomed out to the whole sphere sees it round underneath
+// too, and no dot of it is above the horizon; otherwise the sky. A cell the
+// horizon crosses is sky: ground behind its upper dots drew a black line that
+// came and went as the horizon moved. skyRamp runs from the horizon
 // colour (index 0) to the colour at the top of the canvas (last index); the
 // sky colour of a cell is the ramp entry at its height fraction above that
 // column's horizon. A nil or empty ramp leaves the sky untinted (an airless
@@ -914,17 +1053,14 @@ func (c *Canvas) FillHorizonBackdrop(center orbital.Vec3, radius float64, ground
 		dx := float64(2*col) + 0.5 - float64(cx)
 		onSphere := dx*dx <= pxR2
 		ref := float64(cy) // equator row: the horizon of a column the disk never reaches
-		edgeRow := 0
 		if onSphere {
 			ref = float64(cy) - math.Sqrt(pxR2-dx*dx)
-			edgeRow = int(math.Round(ref))
 		}
+		skyRows := horizonSkyRows(col, cx, cy, pxR2)
 		for row := 0; row < c.rows; row++ {
 			mid := row*4 + 2
-			if onSphere && mid >= edgeRow {
-				if dy := float64(mid - cy); dy*dy <= pxR2 {
-					c.SetCellBackground(col, row, ground)
-				}
+			if dy := float64(mid - cy); dx*dx+dy*dy <= pxR2 && row >= skyRows {
+				c.SetCellBackground(col, row, ground)
 				continue
 			}
 			if last < 0 || ref <= 0 {
@@ -2006,14 +2142,31 @@ func (c *Canvas) String() string {
 		if len(runBuf) == 0 {
 			return
 		}
+		// A styled run is styledRunBG's bytes, written straight out: a frame
+		// where every cell has its own colours is 5,000 runs (#1118).
+		w := sgrWrap{ok: !runStyled}
 		if runStyled {
-			b.WriteString(ink.styledRunBG(runFg, runBg, string(runBuf)))
-		} else {
+			if w = ink.wrapFor(runFg, runBg); !w.ok {
+				b.WriteString(ink.styledRunBG(runFg, runBg, string(runBuf)))
+			}
+		}
+		if w.ok {
+			b.WriteString(w.prefix)
 			for _, r := range runBuf {
 				b.WriteRune(r)
 			}
+			b.WriteString(w.suffix)
 		}
 		runBuf = runBuf[:0]
+	}
+	// overlaid marks the cells that hold an overlay glyph, so the loop below
+	// asks the overlay maps about those cells only, not three times about every
+	// cell. A pinned colour is only ever set together with a glyph.
+	overlaid := make([]bool, c.cols*c.rows)
+	for k := range c.cellOverlays {
+		if k[0] < c.cols && k[1] < c.rows { // Resize does not clear the overlays
+			overlaid[k[1]*c.cols+k[0]] = true
+		}
 	}
 	for i := 0; i < c.rows; i++ {
 		// Cell overlays (v0.5.12) replace the braille char with a
@@ -2023,8 +2176,12 @@ func (c *Canvas) String() string {
 			ch := 0x2800 + rune(c.dc.cells[i*c.dc.stride()+x])
 			cellIdx := i*c.cols + x
 			ch = ink.runeAt(cellIdx, ch)
-			if overlay, ok := c.cellOverlays[[2]int{x, i}]; ok {
-				ch = overlay
+			isOverlay := false
+			if overlaid[cellIdx] {
+				var overlay rune
+				if overlay, isOverlay = c.cellOverlays[[2]int{x, i}]; isOverlay {
+					ch = overlay
+				}
 			}
 			color := ink.colorAt(cellIdx)
 			hasColor := color != ""
@@ -2032,8 +2189,10 @@ func (c *Canvas) String() string {
 			// A pinned overlay color (SetCellLabelColored) wins over the
 			// pixelTag-derived cell color so labels render in the theme
 			// palette even on untagged background cells.
-			if oc, ok := c.cellOverlayColors[[2]int{x, i}]; ok {
-				fg, hasColor = oc, true
+			if overlaid[cellIdx] {
+				if oc, ok := c.cellOverlayColors[[2]int{x, i}]; ok {
+					fg, hasColor = oc, true
+				}
 			}
 			// A blank cell carries no foreground, but a backdrop tint
 			// (#639) still styles it: the run key is (fg, bg) together.
@@ -2046,8 +2205,8 @@ func (c *Canvas) String() string {
 			}
 			cellSolid := false
 			if solid {
-				_, isOverlay := c.cellOverlays[[2]int{x, i}]
-				ch, fg, bg, hasColor, cellSolid = c.solidCell(ink, x, i, isOverlay, ch, fg, bg, hasColor)
+				tinted := c.cellTint != nil && c.cellTint[cellIdx]
+				ch, fg, bg, hasColor, cellSolid = c.solidCell(ink, x, i, isOverlay, tinted, ch, fg, bg, hasColor)
 			}
 			if !hasColor || (ch == ' ' && !cellSolid) {
 				fg = nil
@@ -2101,3 +2260,58 @@ func (c *Canvas) CountOverlayColor(color lipgloss.Color) int {
 	}
 	return n
 }
+
+// FillAirByHeight tints the cells of a side picture by their height above a
+// ground sphere (centre, radius metres), for a picture whose air is at least
+// one cell tall (the caller draws thinner air as a coloured ground line, not as
+// cells): a cell is tinted when any of its pixels is above the ground and its
+// lowest pixel is below the air's top, airM, with tone(h/airM, false) for the
+// height h of its middle. Nothing wholly below the ground, nothing at or above
+// airM, so a sky never shows in a column the air does not reach. tone returns ""
+// for a colour not worth drawing; such a cell is left alone. The bottom row is
+// never tinted: it carries the legend and the scale. This is the Landing View's
+// air (#1077): a side picture, not a camera, so height is real height.
+//
+// Air taller than the canvas is stretched to the canvas top (tone(h/top, true))
+// so the sky still visibly fades instead of showing one flat colour.
+func (c *Canvas) FillAirByHeight(center orbital.Vec3, radius, airM float64, tone func(u float64, stretched bool) lipgloss.Color) {
+	if radius <= 0 || airM <= 0 || c.scale <= 0 {
+		return
+	}
+	cx, cy, _ := c.Project(center)
+	pxR := radius * c.scale
+	height := func(x, y float64) float64 { return math.Hypot(x-float64(cx), y-float64(cy)) - pxR }
+	thick := airM * c.scale
+	if thick < airCellPxH {
+		return
+	}
+	stretched := false
+	top := 0.0
+	for col := 0; col < c.cols; col++ {
+		top = math.Max(top, height(float64(2*col)+0.5, 2))
+	}
+	if top > 0 && top < thick {
+		thick, stretched = top, true
+	}
+	for col := 0; col < c.cols; col++ {
+		for row := 0; row < c.rows-1; row++ {
+			x0, x1 := float64(2*col), float64(2*col+1)
+			y0, y1 := float64(row*4), float64(row*4+3)
+			hs := [4]float64{height(x0, y0), height(x1, y0), height(x0, y1), height(x1, y1)}
+			hMin, hMax := hs[0], hs[0]
+			for _, h := range hs[1:] {
+				hMin, hMax = math.Min(hMin, h), math.Max(hMax, h)
+			}
+			if hMax <= 0 || (!stretched && hMin >= thick) || (stretched && hMin > thick) {
+				continue
+			}
+			u := math.Min(math.Max(height(float64(2*col)+0.5, float64(row*4+2))/thick, 0), 1)
+			if t := tone(u, stretched); t != "" {
+				c.SetCellBackground(col, row, t)
+			}
+		}
+	}
+}
+
+// airCellPxH is a cell's height in pixels (the braille grid is 2x4).
+const airCellPxH = 4

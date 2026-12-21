@@ -70,7 +70,18 @@ import (
 // v7 (ADR 0068 decision 13): each SiteLink gains lz_count and lz_names, the
 // base as its owner laid it out. Additive: a v6 record reads one LZ, so there
 // is no transform and no migrate function.
-const MetaVersion = 7
+//
+// v8 (schema 26, ADR 0074 decision 8): the parked craft payloads are bare
+// save.Craft structs, and from schema 26 they carry each docked part's mate,
+// its flight-dock marks and the t card's port. A v7 record has none and reads
+// as the legacy chain, so there is no transform and no migrate function; the
+// bump makes a v7 host refuse the file instead of dropping a visitor's port.
+// (The ADR planned "MetaVersion 5"; the file was already at 7.)
+//
+// v9 (schema 27): every SiteLink may be kind 4 (SiteFix, a typed point). No
+// transform; the bump makes a v8 host refuse the file instead of reading a
+// point as a landing base.
+const MetaVersion = 9
 
 // Roster roles. Host is the session's root operator (ADR 0034): the
 // player whose machine runs the session, with invite/removal authority
@@ -159,6 +170,11 @@ type Player struct {
 	// without it reads as "" (dots), and an older build's json.Unmarshal
 	// ignores the unknown key, so no MetaVersion bump.
 	Look string `json:"look,omitempty"`
+
+	// Ground is this player's F6 ground pictures (ADR 0080 decision 9):
+	// "clouds-relief", "relief", "clouds" or "none". Additive like Look: a
+	// row without it reads as "" (both), so no MetaVersion bump.
+	Ground string `json:"ground,omitempty"`
 }
 
 // Invite is one outstanding (unredeemed) invite code. The handle is
@@ -511,6 +527,23 @@ func (s *Store) SetLook(fingerprint, look string) error {
 	for i := range m.Roster {
 		if m.Roster[i].Fingerprint == fingerprint {
 			m.Roster[i].Look = look
+			return s.writeMeta(m)
+		}
+	}
+	return ErrNotEnrolled
+}
+
+// SetGround records fingerprint's F6 ground choice on their roster row (ADR
+// 0080 decision 9), persisted immediately like SetLook.
+func (s *Store) SetGround(fingerprint, ground string) error {
+	defer s.lock()()
+	m, err := s.readMeta()
+	if err != nil {
+		return err
+	}
+	for i := range m.Roster {
+		if m.Roster[i].Fingerprint == fingerprint {
+			m.Roster[i].Ground = ground
 			return s.writeMeta(m)
 		}
 	}

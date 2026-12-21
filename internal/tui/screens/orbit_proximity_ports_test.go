@@ -10,6 +10,7 @@ import (
 	"github.com/muesli/termenv"
 
 	"github.com/jasonfen/terminal-space-program/internal/orbital"
+	"github.com/jasonfen/terminal-space-program/internal/render"
 	"github.com/jasonfen/terminal-space-program/internal/settings"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
@@ -251,8 +252,7 @@ func TestDockPortNoseRowsMatchDrawnSprite(t *testing.T) {
 		}
 	}
 	// Across dock seams (0.6 m gaps): the sim length is the drawn sprite's
-	// extent, bottom edge to nose edge, and the Proximity hull rects span the
-	// same length. Every single split and one two-seam split of each loadout.
+	// extent, bottom edge to nose edge. Every single split and one two-seam split of each loadout.
 	checkSeams := func(name string, stages []spacecraft.Stage, seams ...int) {
 		t.Helper()
 		minRow, maxRow := math.Inf(1), math.Inf(-1)
@@ -262,13 +262,6 @@ func TestDockPortNoseRowsMatchDrawnSprite(t *testing.T) {
 		}
 		if got, want := sim.StackLengthM(stages, seams), maxRow-minRow+vesselSubPixelM; math.Abs(got-want) > 1e-9 {
 			t.Errorf("%s seams %v: sim.StackLengthM = %.4f m, drawn sprite is %.4f m", name, seams, got, want)
-		}
-		lo, hi := math.Inf(1), math.Inf(-1)
-		for _, r := range proximityHullRects(stages, seams) {
-			lo, hi = math.Min(lo, r.tailM), math.Max(hi, r.headM)
-		}
-		if got, want := sim.StackLengthM(stages, seams), hi-lo; math.Abs(got-want) > 1e-9 {
-			t.Errorf("%s seams %v: sim.StackLengthM = %.4f m, Proximity hull rects span %.4f m", name, seams, got, want)
 		}
 	}
 	for id, l := range spacecraft.Loadouts {
@@ -358,7 +351,7 @@ func checkPortMark(t *testing.T, basis widgets.Basis, stack []spacecraft.Stage, 
 		// cell beyond the extreme dots, at both ends.
 		drawnTop := maxAlong + vesselSubPixelM/2
 		drawnBottom := minAlong - vesselSubPixelM/2
-		got := proximityPortWorld(orbital.Vec3{}, att, basis, g.Ports[0].OffsetM).Dot(axis)
+		got := proximityPortAt(orbital.Vec3{}, sim.PortGeometryOf(stack, att, seams...), 0).Dot(axis)
 		if math.Abs(got-drawnTop) > 1e-6 {
 			t.Errorf("seams %v attitude %g deg: port drawn at %.3f m along the axis, sprite's nose edge is at %.3f m", seams, deg, got, drawnTop)
 		}
@@ -514,6 +507,228 @@ func TestProximityHullsDrawAsBlocksInTheSolidLooks(t *testing.T) {
 	for _, l := range []settings.Look{settings.LookSolidCoarse, settings.LookSolidFine} {
 		if got := blocks(l); got < dots+3 {
 			t.Errorf("%s: %d full blocks against %d in dots; the hulls are not areas", l, got, dots)
+		}
+	}
+}
+
+// gatewayApproach: a tug 15 m out from the named port of a spawned Gateway, nose
+// on it, the Gateway targeted on its vessel row (ghost: false) or as a friend's
+// reported ghost, with the aim set to that port.
+func gatewayApproach(t *testing.T, key string, ghost bool) (*sim.World, *OrbitView, string) {
+	t.Helper()
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Crafts, w.ActiveCraftIdx = nil, -1
+	tug, err := w.SpawnCraft(sim.SpawnSpec{LoadoutID: "RCS-tug", ParentBodyID: "earth", AltitudeM: 400e3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, err := w.SpawnCraft(sim.SpawnSpec{LoadoutID: "Gateway", ParentBodyID: "earth", AltitudeM: 400e3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, _ := orbital.LVLHBasis(gw.State.R, gw.State.V)
+	gw.State = tug.State
+	gw.CurrentAttitudeDir = frame.AlongTrack
+	gg := sim.VesselPortGeometry(gw)
+	gi := -1
+	for i, p := range gg.Ports {
+		if p.Key == key {
+			gi = i
+		}
+	}
+	if gi < 0 {
+		t.Fatalf("no port %s", key)
+	}
+	dir := gg.PortDir(gi)
+	tug.CurrentAttitudeDir = dir.Scale(-1)
+	tg := sim.VesselPortGeometry(tug)
+	tug.State.R = gg.PortPoint(gw.State.R, gi).Add(dir.Scale(15)).Sub(tg.PortRel(0))
+	tug.State.V = gw.State.V
+	w.SetActiveCraftIdx(0)
+	if ghost {
+		var ports []sim.GhostPort
+		for _, p := range gg.Ports {
+			ports = append(ports, sim.GhostPort{OffsetM: p.OffsetM, Name: p.Name, End: p.End, LateralM: p.LateralM, FaceU: p.DirU, FaceL: p.DirL})
+		}
+		g := sim.Ghost{Owner: "SHA256:g", CraftID: 9, Handle: "pal", Name: "Gateway", PrimaryID: tug.Primary.ID,
+			Pos: w.BodyPosition(tug.Primary).Add(gw.State.R), RelPos: gw.State.R, Vel: gw.State.V,
+			Attitude: gw.CurrentAttitudeDir, NoseM: gg.NoseM, WidthM: gg.WidthM, Ports: ports}
+		w.Crafts = w.Crafts[:1]
+		w.Ghosts = []sim.Ghost{g}
+		w.SetTargetGhost("SHA256:g", 9)
+		w.SetTargetPort(sim.GhostPortKey(ports[gi]))
+	} else {
+		w.SetTargetCraft(1)
+		w.SetTargetPort(key)
+	}
+	w.ViewMode = sim.ViewProximity
+	v := newProximityTestView(t, 140, 40)
+	v.Render(w, 0, 140, 40)
+	for i := 0; i < 6; i++ {
+		v.ZoomIn()
+	}
+	return w, v, v.Render(w, 0, 140, 40)
+}
+
+func degBetween(a, b orbital.Vec3) float64 {
+	return math.Acos(math.Max(-1, math.Min(1, a.Unit().Dot(b.Unit())))) * 180 / math.Pi
+}
+
+// The corridor, the view centre, the 50 m ring and the port line follow the port the pair uses (the
+// aimed one), not port 0 of the station (review L3 F1). 1:bottom is the control: it is port 0's
+// own axis on a Gateway, so it read right before. Redundant with: none.
+func TestProximityApproachFollowsTheAimedPort(t *testing.T) {
+	for _, key := range []string{"1:bottom", "1:side-a", "1:side-b"} {
+		w, v, _ := gatewayApproach(t, key, false)
+		st, ok := w.ProximityState()
+		if !ok || !st.HasPort {
+			t.Fatalf("%s: no proximity port", key)
+		}
+		port := st.Target.Ports[st.TargetPort]
+		if port.Key != key {
+			t.Fatalf("setup: pair is on %s, want %s", port.Key, key)
+		}
+		want := st.Target.PortPoint(st.TargetWorld, st.TargetPort)
+		from, to, ok := corridorSegment(st)
+		if !ok {
+			t.Fatalf("%s: no corridor", key)
+		}
+		off := degBetween(to.Sub(from), st.Target.PortDir(st.TargetPort))
+		t.Logf("%-9s corridor %.0f deg off the port axis, starts %.2f m from the port; ring centre %.2f m from it",
+			key, off, from.Sub(want).Norm(), proximityGateRingCentre(st).Sub(want).Norm())
+		if off > 1 || from.Sub(want).Norm() > 0.1 {
+			t.Errorf("%s: corridor is %.0f deg off the port axis and starts %.2f m from the port", key, off, from.Sub(want).Norm())
+		}
+		if d := proximityGateRingCentre(st).Sub(want).Norm(); d > 0.1 {
+			t.Errorf("%s: the 50 m ring is centred %.2f m from the port flown to", key, d)
+		}
+
+		// The dashed port line, drawn from the canvas: cells lit along the straight
+		// segment own port -> aimed port, against own port -> port 0.
+		at := func(i int) orbital.Vec3 { return st.Target.PortPoint(st.TargetWorld, i) }
+		own := st.Own.PortPoint(st.CraftWorld, 0)
+		lit := func(b orbital.Vec3) (n, tot int) {
+			for k := 1; k < 60; k++ {
+				p := own.Add(b.Sub(own).Scale(float64(k) / 60))
+				c, r, on := v.canvasCell(p)
+				if !on {
+					continue
+				}
+				tot++
+				if v.canvas.CountColorIn(render.ColorTarget, c, r, c, r) > 0 {
+					n++
+				}
+			}
+			return
+		}
+		nAim, tAim := lit(at(st.TargetPort))
+		n0, t0 := lit(at(0))
+		t.Logf("%-9s port line lit toward the aimed port %d/%d, toward port 0 %d/%d", key, nAim, tAim, n0, t0)
+		if nAim*2 < tAim {
+			t.Errorf("%s: the port line is lit on %d/%d cells toward the port flown to", key, nAim, tAim)
+		}
+	}
+}
+
+// Every open port of the target is ringed and named, the one the pair uses bright and the rest dim,
+// each ring on its own port (out along the axis and across it for a radial port), for a vessel of
+// yours and for a friend's reported one. The pin that was missing when F1 got through (review L3 F6;
+// recorded sabotages: ring only the first port, bright on port 0, no names, no sideways offset).
+// Redundant with: none.
+func TestProximityRingsEveryOpenPortAndBrightensTheAimedOne(t *testing.T) {
+	for _, ghost := range []bool{false, true} {
+		for _, key := range []string{"1:bottom", "1:side-a", "1:side-b"} {
+			w, v, frame := gatewayApproach(t, key, ghost)
+			st, ok := w.ProximityState()
+			if !ok || !st.HasPort || len(st.Target.Ports) != 3 {
+				t.Fatalf("ghost=%v %s: want a pair against a Gateway with 3 open ports", ghost, key)
+			}
+			cells := map[[2]int]bool{}
+			for i, p := range st.Target.Ports {
+				at := proximityPortAt(st.TargetWorld, st.Target, i)
+				col, row, on := v.canvasCell(at)
+				if !on {
+					t.Fatalf("ghost=%v aim %s: port %s is off the canvas", ghost, key, p.Key)
+				}
+				if cells[[2]int{col, row}] {
+					t.Errorf("ghost=%v aim %s: port %s shares its ring cell (%d,%d) with another port", ghost, key, p.Key, col, row)
+				}
+				cells[[2]int{col, row}] = true
+				if got := frameRune(frame, col, row); got != proximityPortMarkGlyph {
+					t.Errorf("ghost=%v aim %s: port %s: cell (%d,%d) = %q, want a ring", ghost, key, p.Key, col, row, got)
+				}
+				for k, r := range sim.PortLabel(p.End) {
+					if got := frameRune(frame, col+2+k, row); got != r {
+						t.Errorf("ghost=%v aim %s: port %s: label cell %d = %q, want %q of %q", ghost, key, p.Key, k, got, r, sim.PortLabel(p.End))
+						break
+					}
+				}
+				// Clear this ring's overlay: the colour whose count drops is the ring's.
+				bright, dim := v.canvas.CountOverlayColor(render.ColorTarget), v.canvas.CountOverlayColor(render.ColorDim)
+				v.canvas.ClearCellOverlay(at)
+				got := ""
+				switch {
+				case v.canvas.CountOverlayColor(render.ColorTarget) == bright-1:
+					got = "bright"
+				case v.canvas.CountOverlayColor(render.ColorDim) == dim-1:
+					got = "dim"
+				}
+				want := "dim"
+				if i == st.TargetPort {
+					want = "bright"
+				}
+				if got != want {
+					t.Errorf("ghost=%v aim %s: port %s is %q, want %q", ghost, key, p.Key, got, want)
+				}
+			}
+		}
+	}
+}
+
+// Tilted 60 degrees out of the picture's plane a hull is drawn half as long, for
+// your own vessel, a friend's reported one and the dotted box, and the port mark stays on
+// its drawn nose (ADR 0080 decision 3). Redundant with: none.
+func TestProximityTiltedHullIsForeshortenedWithItsPort(t *testing.T) {
+	const scale = 4.0
+	stages := stagesOf(t, "apollo-sm", "command-module")
+	for _, deg := range []float64{0, 60, 90} {
+		r := deg * math.Pi / 180
+		att := orbital.Vec3{X: math.Cos(r), Z: math.Sin(r)}
+		g := sim.PortGeometryOf(stages, att)
+		ghost := sim.Ghost{Attitude: att, NoseM: g.NoseM, WidthM: g.WidthM}
+		for _, kind := range []string{"own", "ghost", "box"} {
+			v := newProximityTestView(t, 140, 40)
+			v.canvas.SetBasis(widgets.Basis{X: orbital.Vec3{X: 1}, Y: orbital.Vec3{Y: 1}})
+			v.canvas.SetScale(scale)
+			v.canvas.Center(orbital.Vec3{})
+			shown, ok := false, false
+			switch kind {
+			case "ghost":
+				ok = v.drawProximityGhostHull(&shown, ghost, orbital.Vec3{})
+			case "box":
+				frame := orbital.LVLHFrame{AlongTrack: orbital.Vec3{X: 1}, RadialOut: orbital.Vec3{Y: 1}}
+				ok = v.drawProximityHullBox(&shown, 99, orbital.Vec3{}, att, frame, g, render.ColorTarget)
+			default:
+				ok = v.drawProximityHull(&shown, &spacecraft.Spacecraft{Stages: stages, CurrentAttitudeDir: att}, orbital.Vec3{})
+			}
+			if !ok {
+				t.Fatalf("%g degrees, %s: no hull", deg, kind)
+			}
+			got := float64(litExtentAcross(v, 0, v.canvas.Rows()*4-1)) / scale
+			want := g.NoseM*math.Cos(r) + g.WidthM*math.Sin(r)
+			if kind == "box" && deg == 60 { // a flat outline has no end to show
+				want = g.NoseM * math.Cos(r)
+			}
+			if math.Abs(got-want) > 3 { // the nose tapers, the engine bell sticks out
+				t.Errorf("%g degrees, %s: hull is %.1f m across the picture, want about %.1f of its %.1f m", deg, kind, got, want, g.NoseM)
+			}
+			px, py, _ := v.canvas.Project(proximityPortAt(orbital.Vec3{}, g, 0).Sub(att.Scale(0.5)))
+			if kind != "box" && !v.canvas.SubPixelSet(px, py) {
+				t.Errorf("%g degrees, %s: the port mark is off the hull", deg, kind)
+			}
 		}
 	}
 }

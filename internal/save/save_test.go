@@ -162,7 +162,8 @@ func TestDecouplePlanRoundtripMidStaging(t *testing.T) {
 }
 
 // ADR 0073 guard 13: a Gateway saved docked comes back docked with its plan
-// [2] and no free port, and U after the load gives two ported vessels.
+// [2] and (ADR 0074: HALO's three other ports free, not none), and U after the
+// load gives two ported vessels.
 func TestGatewayPairSurvivesASave(t *testing.T) {
 	w, err := sim.NewWorld()
 	if err != nil {
@@ -175,16 +176,20 @@ func TestGatewayPairSurvivesASave(t *testing.T) {
 	}
 	got := saveLoad(t, w)
 	c := got.ActiveCraft()
-	if len(c.DockedComponents) != 2 || len(c.DecouplePlan) != 1 || c.DecouplePlan[0] != 2 || sim.VesselPortGeometry(c).HasPort() {
-		t.Fatalf("loaded pair: %d components, plan %v, free port %v; want 2, [2], none",
-			len(c.DockedComponents), c.DecouplePlan, sim.VesselPortGeometry(c).HasPort())
+	if len(c.DockedComponents) != 2 || len(c.DecouplePlan) != 1 || c.DecouplePlan[0] != 2 || len(sim.VesselPortGeometry(c).Ports) != 3 {
+		t.Fatalf("loaded pair: %d components, plan %v, free ports %d; want 2, [2], 3",
+			len(c.DockedComponents), c.DecouplePlan, len(sim.VesselPortGeometry(c).Ports))
 	}
 	if !got.Undock(got.ActiveCraftIdx) || len(got.Crafts) != 2 {
 		t.Fatalf("U after the load: %d vessels", len(got.Crafts))
 	}
 	for _, v := range got.Crafts {
-		if n := len(sim.VesselPortGeometry(v).Ports); n != 1 {
-			t.Errorf("%s has %d free ports after U, want 1", v.Name, n)
+		want := 1
+		if v.Stages[0].Name == "HALO" { // ADR 0074: HALO alone has all four
+			want = 4
+		}
+		if n := len(sim.VesselPortGeometry(v).Ports); n != want {
+			t.Errorf("%s has %d free ports after U, want %d", v.Name, n, want)
 		}
 	}
 }
@@ -1706,5 +1711,75 @@ func TestV20WreckLoadsPinnedWithSite(t *testing.T) {
 	got.AdoptOldWrecks() // equal case: already has a site
 	if len(got.Sites) != 1 {
 		t.Errorf("second adopt left %d sites, want 1", len(got.Sites))
+	}
+}
+
+// #1142: a landed Moon vessel and a Moon site are stored as lat/lon, so they
+// load on the same ground whichever way the Moon's lon 0 faces; the vessel's
+// inertial R is rebuilt from them on the first tick, never read from the file.
+func TestLandedMoonVesselAndSiteKeepLatLonAcrossASave(t *testing.T) {
+	testSavesDir(t)
+	w := newTestWorld(t)
+	c, err := w.SpawnCraft(sim.SpawnSpec{LoadoutID: spacecraft.LoadoutSaturnVID, ParentBodyID: "moon", Launchpad: true, Latitude: 10})
+	if err != nil || !c.Landed {
+		t.Fatalf("spawn on the Moon: %v landed=%v", err, c != nil && c.Landed)
+	}
+	c.LandedLatDeg, c.LandedLonDeg = 0.67, 23.47 // Tranquility Base
+	w.Tick()
+	w.Sites = append(w.Sites, sim.Site{ID: 1, Body: "Moon", System: "Sol", LatDeg: 0.67, LonDeg: 23.47, Name: "Tranquility"})
+	info, err := save.WriteNamed(w, "moon-landed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := save.LoadID(info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := got.ActiveCraft()
+	if g.LandedLatDeg != 0.67 || g.LandedLonDeg != 23.47 || got.Sites[0].LatDeg != 0.67 || got.Sites[0].LonDeg != 23.47 {
+		t.Errorf("vessel (%v,%v) site (%v,%v), want both at 0.67, 23.47", g.LandedLatDeg, g.LandedLonDeg, got.Sites[0].LatDeg, got.Sites[0].LonDeg)
+	}
+	got.Tick()
+	lat, lon := render.WorldToBodyFixed(g.Primary, render.Vec3{X: g.State.R.Unit().X, Y: g.State.R.Unit().Y, Z: g.State.R.Unit().Z}, got.Clock.SimTime)
+	if math.Abs(lat-0.67) > 1e-6 || math.Abs(lon-23.47) > 1e-6 {
+		t.Errorf("after load and a tick the vessel sits over (%.6f, %.6f), want (0.67, 23.47)", lat, lon)
+	}
+}
+
+// ADR 0078 decision 4: typed points ride the existing Sites list; SiteFix is
+// stored as its integer (4) and comes back a SiteFix, name, lat and lon intact,
+// with no schema bump (SchemaVersion unchanged by this slice).
+func TestTypedPointRoundTrips(t *testing.T) {
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, _ := w.AddPoint(-89.5, 0)
+	id2, _ := w.AddPoint(10.25, 190)
+	w.RenameSite(id2, "relay spot")
+	path := filepath.Join(t.TempDir(), "save.json")
+	if err := save.Save(w, path); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), `"kind": 4`) && !strings.Contains(string(raw), `"kind":4`) {
+		t.Errorf("save does not store the point kind as 4: %s", raw)
+	}
+	got, err := save.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Sites) != 2 {
+		t.Fatalf("%d sites back, want 2", len(got.Sites))
+	}
+	for i, want := range []struct {
+		id       uint64
+		name     string
+		lat, lon float64
+	}{{id1, "point -89.5 0", -89.5, 0}, {id2, "relay spot", 10.25, -170}} {
+		s := got.Sites[i]
+		if s.ID != want.id || s.Kind != sim.SiteFix || s.Name != want.name || s.LatDeg != want.lat || s.LonDeg != want.lon || s.Body != w.Sites[i].Body {
+			t.Errorf("site %d = %+v, want id %d %q %v %v a SiteFix", i, s, want.id, want.name, want.lat, want.lon)
+		}
 	}
 }

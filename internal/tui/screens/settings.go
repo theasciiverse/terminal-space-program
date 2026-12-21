@@ -52,6 +52,7 @@ const (
 	SettingsActionCycleEmptyReadings                         // cycle Full / Tidy / Compact (ADR 0051 W6, #482)
 	SettingsActionCycleRecordingWindow                       // cycle the Flight Recording window (ADR 0062)
 	SettingsActionCycleLook                                  // cycle the Look, dots / solid (ADR 0072)
+	SettingsActionCycleGround                                // step the ground pictures, clouds / relief (ADR 0080)
 )
 
 // gameplayRows is the number of non-chip toggle rows (Tutorial, Challenges)
@@ -67,7 +68,7 @@ const savesRows = 2
 // displayRows is the display-section row count below saves: the Empty
 // readings cycler (ADR 0051 W6). It occupies cursor index
 // len(AllChips)+gameplayRows+savesRows.
-const displayRows = 2
+const displayRows = 3
 
 // HandleKey maps a raw key string to a SettingsAction. Up/down (and
 // k/j) move the cursor with wrap-around; space / enter toggles the
@@ -119,6 +120,8 @@ func (s *SettingsScreen) toggleAt(i int) (SettingsAction, settings.Chip) {
 		return SettingsActionCycleEmptyReadings, ""
 	case len(settings.AllChips) + gameplayRows + savesRows + 1:
 		return SettingsActionCycleLook, ""
+	case len(settings.AllChips) + gameplayRows + savesRows + 2:
+		return SettingsActionCycleGround, ""
 	default:
 		if i >= 0 && i < len(settings.AllChips) {
 			return SettingsActionToggle, settings.AllChips[i]
@@ -181,6 +184,14 @@ func (s *SettingsScreen) Render(prefs settings.Settings, width, height int) stri
 		}
 		return "[ ] " + label
 	}
+	// chipBox is a chip's checkbox; coverage has three steps, so its lap step
+	// reads ticked with its own label rather than an unticked "now".
+	chipBox := func(c settings.Chip) string {
+		if c == settings.ChipCoverageNow && prefs.CoverageLap {
+			return checkbox(true, "Coverage over a lap")
+		}
+		return checkbox(prefs.ChipEnabled(c), c.Label())
+	}
 	// desc word-wraps a box's description to the box (it used to truncate
 	// with "…", cutting SAVES and DISPLAY off mid-word at 140x40). Rows
 	// below it are placed by len(lines), so click targets follow the wrap.
@@ -219,12 +230,12 @@ func (s *SettingsScreen) Render(prefs settings.Settings, width, height int) stri
 		chips = append(chips, marker(first > 0, "▲", first))
 		for i := first; i < last; i++ {
 			c := settings.AllChips[i]
-			chips = append(chips, row(i, 2+len(chips), 0, lw, checkbox(prefs.ChipEnabled(c), c.Label())))
+			chips = append(chips, row(i, 2+len(chips), 0, lw, chipBox(c)))
 		}
 		chips = append(chips, marker(last < len(settings.AllChips), "▼", len(settings.AllChips)-last))
 	} else {
 		for i, c := range settings.AllChips {
-			chips = append(chips, row(i, 2+len(chips), 0, lw, checkbox(prefs.ChipEnabled(c), c.Label())))
+			chips = append(chips, row(i, 2+len(chips), 0, lw, chipBox(c)))
 		}
 	}
 	left := formBox(s.theme, "CHIPS", chips, lw)
@@ -269,6 +280,8 @@ func (s *SettingsScreen) Render(prefs settings.Settings, width, height int) stri
 			"Empty readings: ‹ "+prefs.EmptyReadingsMode().Label()+" ›"))
 		ls = append(ls, row(len(settings.AllChips)+gameplayRows+savesRows+1, y+2+len(ls), lw+1, lw+1+rw,
 			"Look (F8): ‹ "+prefs.LookMode().Label()+" ›"))
+		ls = append(ls, row(len(settings.AllChips)+gameplayRows+savesRows+2, y+2+len(ls), lw+1, lw+1+rw,
+			"Ground (F6): ‹ "+prefs.GroundMode().Label()+" ›"))
 		stack("DISPLAY", ls)
 	}
 

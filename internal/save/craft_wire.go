@@ -90,6 +90,7 @@ func CraftToWire(c *spacecraft.Spacecraft) Craft {
 	// can't be dropped from one path but not the other.
 	wc.Stages = simStagesToWire(c.Stages)
 	wc.NewestSeam = c.NewestSeam
+	wc.PortAim = c.PortAim
 	for _, dc := range c.DockedComponents {
 		wc.DockedComponents = append(wc.DockedComponents, DockedComponent{
 			Name:             dc.Name,
@@ -110,6 +111,8 @@ func CraftToWire(c *spacecraft.Spacecraft) Craft {
 			Owner:            dc.Owner,
 			CraftID:          dc.CraftID,
 			AttitudeMode:     modeToWire(dc.AttitudeMode),
+			Mate:             mateToWire(dc.Mate),
+			DockedEnds:       dc.DockedEnds,
 		})
 	}
 	for _, n := range c.Nodes {
@@ -155,6 +158,7 @@ func CraftToWire(c *spacecraft.Spacecraft) Craft {
 			RendezvousArrivalSec: n.RendezvousArrivalSec,
 			RendezvousOrbitLabel: n.RendezvousOrbitLabel,
 			RendezvousLaps:       n.RendezvousLaps,
+			EndPeriodSec:         n.EndPeriodSec,
 		})
 	}
 	if c.ActiveBurn != nil {
@@ -174,6 +178,7 @@ func CraftToWire(c *spacecraft.Spacecraft) Craft {
 			TargetGhostOwner: ab.TargetGhostOwner,
 			PlannedDV:        ab.PlannedDV,
 			NodeIndex:        ab.NodeIndex,
+			EndPeriodSec:     ab.EndPeriodSec,
 		}
 	}
 	// v0.9.3 polish: per-craft Target. Skip serialising when the craft has
@@ -202,12 +207,14 @@ func CraftToWire(c *spacecraft.Spacecraft) Craft {
 			GhostOwner: c.Target.GhostOwner,
 			SiteID:     c.Target.SiteID,
 			LZ:         c.Target.LZ,
+			Port:       c.Target.Port,
 		}
 	}
 	if k := c.LZClaim; k.N > 0 { // schema v24 (ADR 0068)
 		wc.LZClaim = &LZClaimWire{Owner: k.Owner, SiteID: k.SiteID, N: k.N}
 	}
 	// ADR 0059 (schema v17): batch tag and raise order.
+	wc.DeployedBy = c.DeployedBy
 	wc.BatchID, wc.BatchLead, wc.Raise = c.BatchID, c.BatchLead, raiseToWire(c.Raise)
 	wc.Landing = landingToWire(c.Landing) // schema v22 (ADR 0067)
 	wc.NavMode = c.NavFrame               // schema v23 (ADR 0067 P22)
@@ -402,8 +409,12 @@ func CraftFromWire(wc Craft, systems []bodies.System) (*spacecraft.Spacecraft, e
 			Owner:            dc.Owner,
 			CraftID:          dc.CraftID,
 			AttitudeMode:     modeFromWire(dc.AttitudeMode),
+			Mate:             mateFromWire(dc.Mate),
+			DockedEnds:       dc.DockedEnds,
 		})
 	}
+	dropCorruptMates(c.DockedComponents)
+	c.PortAim = wc.PortAim
 	// A save written after a stage was dropped from the bottom (before #707's
 	// fix) records components that still claim the dropped stages; trim them
 	// so the loaded composite tiles its stack.
@@ -433,6 +444,7 @@ func CraftFromWire(wc Craft, systems []bodies.System) (*spacecraft.Spacecraft, e
 			RendezvousArrivalSec: n.RendezvousArrivalSec,
 			RendezvousOrbitLabel: n.RendezvousOrbitLabel,
 			RendezvousLaps:       n.RendezvousLaps,
+			EndPeriodSec:         n.EndPeriodSec,
 		})
 	}
 	if wc.ActiveBurn != nil {
@@ -449,6 +461,7 @@ func CraftFromWire(wc Craft, systems []bodies.System) (*spacecraft.Spacecraft, e
 			TargetGhostOwner: wc.ActiveBurn.TargetGhostOwner, // #294 review finding 5
 			PlannedDV:        wc.ActiveBurn.PlannedDV,
 			NodeIndex:        wc.ActiveBurn.NodeIndex,
+			EndPeriodSec:     wc.ActiveBurn.EndPeriodSec,
 		}
 		// #447 review finding 8: a save written before PlannedDV existed
 		// decodes it as the zero value, and app.go's burn-finished flash
@@ -497,11 +510,13 @@ func CraftFromWire(wc Craft, systems []bodies.System) (*spacecraft.Spacecraft, e
 			GhostOwner: wc.Target.GhostOwner,
 			SiteID:     wc.Target.SiteID,
 			LZ:         wc.Target.LZ,
+			Port:       wc.Target.Port,
 		}
 	}
 	if k := wc.LZClaim; k != nil {
 		c.LZClaim = spacecraft.LZClaim{Owner: k.Owner, SiteID: k.SiteID, N: k.N}
 	}
+	c.DeployedBy = wc.DeployedBy
 	c.BatchID, c.BatchLead, c.Raise = wc.BatchID, wc.BatchLead, raiseFromWire(wc.Raise)
 	c.Landing = landingFromWire(wc.Landing)
 	// R9: a burn's engine is not on the wire (no schema bump). N's own nodes
@@ -631,5 +646,53 @@ func restoreCatalogRCS(c *spacecraft.Spacecraft) {
 		}
 		st.MonopropMass *= cat[i].MonopropCap / st.MonopropCap
 		st.MonopropCap, st.RCSThrust = cat[i].MonopropCap, cat[i].RCSThrust
+	}
+}
+
+func mateToWire(m *spacecraft.DockMate) *MateWire {
+	if m == nil {
+		return nil
+	}
+	return &MateWire{End: m.End, Host: m.Host, HostEnd: m.HostEnd}
+}
+
+func mateFromWire(m *MateWire) *spacecraft.DockMate {
+	if m == nil {
+		return nil
+	}
+	return &spacecraft.DockMate{End: m.End, Host: m.Host, HostEnd: m.HostEnd}
+}
+
+// dropCorruptMates clears every mate of a composite whose mate record cannot
+// be a tree over its components (a host out of range, a part hosted on
+// itself, a loop), so a hand-edited or damaged file loads as the legacy chain
+// instead of looping the layout.
+func dropCorruptMates(comps []spacecraft.DockedComponent) {
+	bad := false
+	for k, dc := range comps {
+		if dc.Mate == nil {
+			continue
+		}
+		if dc.Mate.Host < 0 || dc.Mate.Host >= len(comps) || dc.Mate.Host == k {
+			bad = true
+			break
+		}
+		x := k
+		for i := 0; comps[x].Mate != nil; i++ {
+			if i > len(comps) {
+				bad = true
+				break
+			}
+			x = comps[x].Mate.Host
+			if x < 0 || x >= len(comps) {
+				bad = true
+				break
+			}
+		}
+	}
+	if bad {
+		for k := range comps {
+			comps[k].Mate = nil
+		}
 	}
 }

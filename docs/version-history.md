@@ -2,6 +2,101 @@
 
 Newest first. One headline per release, then the concrete changes and the issues they closed.
 
+### v0.76.0
+
+Vessels you can see from every side, a chase view, and planets with ground, mountains and clouds (PRs `#1173` to `#1175`, `#1177`, `#1178`, `#1181` to `#1183`, `#1185` to `#1187`, `#1188`; closes `#1107`, `#1109`, `#1110`, `#1138`, `#1150`, `#1151`, `#1161` to `#1163`, `#1169`, `#1172`, `#1179`, `#1184`; tag `v0.76.0`). Save schema 28: a v0.75 build cannot open saves this one writes; this build opens v0.75 saves.
+
+- **Chase view (`F4`)**: a camera behind and above your vessel, looking where it is going, over ground that runs to a curved horizon. Your orbit runs ahead until the ground hides it, and other vessels are where they really are. `{` `}` swing the camera, `>` `<` raise and lower it, `+` `-` move it, and zooming in narrows the view so the planet behind grows too. `F4` again goes back.
+- **Vessels are drawn as their real hulls**, at true size and from the camera's angle, on the map close in, in the launch view and in the Proximity View: separate Falcon Heavy cores, engines, legs, open chutes, ribbed solar wings that turn to the Sun. Other players' vessels stay arrows on the map.
+- **Closer zoom**: down to 0.15 m a dot on the map and 0.2 m a dot in the launch view.
+- **Solid looks: mountains and craters are shaded from real heights** on the Moon, Mars and Earth.
+- **Solid looks: Earth has clouds** that drift with game time. They are invented, not real weather, and fade out as you zoom in on the map so they never hide a pad. The chase view keeps them.
+- **Earth's map is four times finer**, and in the solid looks its land and sea get a light and dark pattern close up.
+- **`F6` picks the ground pictures**: clouds and relief, relief only, clouds only, neither. Settings has the same choice, and it is saved.
+- **`L` on a vessel with an ordinary engine spaces comsats**: pick how many satellites and how many laps, and two burns carry it one slot round its own orbit, ready to release the next one with `Y`.
+- **Launch view**: a body zoomed out to full size is round underneath, and the flickering horizon line and launch tower hold still.
+- **During a planted burn, ENGINE, TWR and the flight recording show the throttle the burn is flying.** They showed the hand throttle, so a full burn could read 0%.
+- **A multiplayer guest's settings changes no longer end up in the host's `settings.json`.**
+- **Known issue.** With Earth filling the map at about 150x warp or more, the solid looks take about 6 ms a frame, against the 5 ms budget.
+
+### v0.75.2
+
+Zooming in close is smoother (PR `#1171`; closes `#1118`; tag `v0.75.2`). Save schema 27, unchanged. The picture is the same as v0.75.1.
+
+- **Drawing the map close up costs about half as much, in every look** (`F8`). At 140x40 on an M5 Mac with the view moving, a solid frame over a coast goes from 2.9 to 1.4 ms, and one near the day and night line from 7.7 to 3.7 ms. Dots go from 1.9 to 1.0 ms.
+
+### v0.75.1
+
+The Nix package installs the game and nothing else (PR `#1170`; tag `v0.75.1`). Save schema 27, unchanged. The game itself is the same as v0.75.0.
+
+- **Nix installs no longer include `genmaps`**, the developer tool that turns the NASA and USGS images into the planet maps. It came along from v0.74.0 because the Nix recipe builds every program in the source. The maps in the game are unchanged.
+
+### v0.75.0
+
+Surface targets, points, coverage and the Follow view (PRs `#1126`, `#1127`, `#1132`, `#1133`, `#1141`, `#1143`, `#1146` to `#1148`, `#1152` to `#1156`, `#1158`, `#1159`; closes `#875` to `#879`, `#1121`, `#1134`, `#1142`, `#1144`, `#1145`; tag `v0.75.0`). Save schema 27: a v0.74 build cannot open saves this one writes; this build opens v0.74 saves.
+
+- **Follow view**, the new default and first `v` stop: the camera rides with your vessel above your orbit, the ground streaming beneath. `>` / `<` raise and lower it from 90° above your orbit to 90° below, `{` / `}` turn it.
+- **New games open on Earth** at a 1000 km scale.
+- **TARGET on a surface site reads the time to your next pass over it and how far off your track it lies**; the map's ✕ follows the turning body.
+- **`t` card: `/` finds a target by name, and `p` adds a point** at any latitude and longitude (the Moon's poles and Von Kármán come built in). `r` renames and `d` deletes your own points. Long names scroll when highlighted.
+- **The path ends at the ground** in a ⊗ on the orbit map, planned legs too.
+- **Coverage**: body info (`i`, now opening on the body you are at, `←`/`→` step bodies) lists coverage for the sites and points; the map tints the ground green where a relay links it this instant, or in three shades over a lap. F7 (or F3 `c`) cycles now, over a lap, off; with nothing targeted it tints the body you are at. The tint shows in the solid looks too.
+- **Moons are drawn from the side you look at**, and the Moon's near side faces Earth, so Apollo sites see Earth overhead.
+- **Bodies spin at their true rate at every warp**, so the ground under a landed vessel matches the map after high warp.
+- **`N` plans a deorbit to a site off your track from a low orbit** that used to say "no solution".
+- **Docking at a station port you aimed at works when you arrive at another**; visitors at side ports draw solid; a fleet's tick cost is back under v0.72's.
+- **Spawn form: `↑`/`↓` walk the vessel list, `/` finds a vessel.**
+- **Body info and the mission ladder take only their own keys**: flight keys do nothing there.
+- Map frames are cheaper to draw (idle CPU lower).
+
+### v0.74.0
+
+Real maps and a retuned solid look (PRs `#1111` to `#1114`, `#1116`, `#1117`; closes `#1094`, `#1101` to `#1104`, `#1108`; tag `v0.74.0`). Save schema 26, unchanged.
+
+- **Earth, the Moon and Mars use real surface maps**, drawn in the game's own colours: coastlines and islands on Earth, maria and craters on the Moon, Hellas and Valles Marineris on Mars. Maps from NASA and USGS; credits in `NOTICE.md`.
+- **Io, Europa, Ganymede and Callisto are redrawn**: curved cracks on Europa, volcanic spots on Io, grooved terrain on Ganymede, rayed craters on Callisto. The change shows in every look.
+- **Solid looks: the night side is darker** (dots is unchanged).
+- **Solid looks: zoomed onto a planet you see lit ground** under you instead of a flat light-blue wall.
+- **Solid looks: rockets show their stage bands**, so the cores of a Falcon Heavy read apart.
+- **Known issue.** Zoomed all the way onto a planet, the solid looks cost about 27% more per frame than dots, against the 15% budget (`#1073`).
+
+### v0.73.3
+
+The Flight Recording logs the right inclination (PR `#1100`; closes `#949`; tag `v0.73.3`). Save schema 26, unchanged.
+
+- **Recorded inclination is against the primary's equator.** It was measured against the ecliptic, so a Cape launch logged about 26° or 36° instead of 28.5°. Heliocentric orbits still log against the ecliptic, as the HUD reads them.
+
+### v0.73.2
+
+Fixes from the post-review triage (PRs `#1090` to `#1093`, `#1095` to `#1097`; closes `#1067` to `#1072`, `#1075`; tag `v0.73.2`). Save schema 26, unchanged.
+
+- **A dropped stage you fly by hand keeps its fuel.** Switching to a dropped booster with `N` off and pressing `b` used to lock the whole tank away as the recovery reserve after one tick. The cutoff now applies only on the climb.
+- **Launch cues stay off far from the pad.** A plane-change burn at the Moon's distance could swing periapsis into Earth's air and bring back the ascent path, the air scale and `ORBIT READY`. Above ten times the Orbit Floor (1,750 km at Earth) the ascent is over, whatever periapsis says.
+- **CAPTURE PREVIEW no longer reads a 0.00 m/s capture.** When the predicted path ends on the Moon's surface mid-burn, the preview hides instead.
+- **The maneuver planner** prints engines under 1 kN in newtons (`2.33 N`, not `0.002 kN`), and its picture follows `F8` like every other view.
+- **New guard tests** for the two rendezvous periapsis checks and eight solid-look behaviours.
+- **Known issue.** The solid looks cost about 12% more per idle frame than dots, against ADR 0072's 3% budget (`#1073`).
+
+### v0.73.1
+
+Every launch has its own drone ship (PR `#1089`; closes `#1088`; tag `v0.73.1`). Save schema 26, unchanged.
+
+- **A booster from an older flight no longer fills a new drone ship.** The ship follows your heading, so a launch flown the same way as an earlier one put its ship on the same spot, and the old booster still standing there made the new ship full: no cutoff, and the drop was refused `no free LZ`. A ship now counts only its own launch's stages. Ships and the boosters on them stay where they are.
+- **A full recovery site says so on the climb.** The cutoff used to give up silently and the stage burned dry. It now flashes `<site>: no free LZ` once, in the climb.
+- **Known issue.** A booster landing on a ship that sits over an older one may be announced with the older ship's name.
+
+### v0.73.0
+
+HALO's four ports, a first launch view, and a navball that turns the right way (ADR 0074; PRs `#1078`, `#1083`, `#1084`, `#1085`, `#1086`; closes `#1052`, `#1082`; tag `v0.73.0`). **Save schema 26** (older saves load; Gateways in them get HALO's four ports).
+
+- **HALO has four ports.** Axial 1 (the PPE end), axial 2, radial 1 and radial 2. With PPE on, three visitors fit. `t` opens a vessel's ports with `→`, and `enter` aims at one. The docking gate, the magnet, the Proximity View corridor, port line, 50 m ring and port rings all follow the port you aim at. A friend's station rings every port, with the aimed one bright.
+- **`U` lists the docked vessels.** The newest is selected, and `enter` parts that one together with whatever hangs on it. A friend's vessel releases through the dock ledger, and a friend's Gateway docked to yours can leave from either seat and comes home whole.
+- **Docked stacks lay out by their ports.** Visitors on a side or below draw in the Proximity View with joint lines and names, and the view centres on the newest joint. `space` does nothing at a docking joint. The title counts docked vessels (`Gateway-1 +4 docked`) and never cuts the count.
+- **First launch view.** A new game opens in the Right view on 24 Feb 2000 with the Americas in daylight; the first Moon burn is about 12 days out. Your vessel's arrow blinks white and yellow. In the solid looks your own orbit is one solid line, and its far half hides behind the planet at every zoom. Your orbit keeps its colour beside a co-orbital vessel, targeted or not. New players start on solid fine in Ghostty, kitty, foot and Rex. The map's dotted atmosphere ring is gone; the air is the haze on the disc edge.
+- **Navball.** The ball was mirrored left and right (turning the nose right moved prograde right). It now agrees with the new heading strip under it: N left of E at heading 045. Pitch rungs are one row per 10 degrees, and a number on the reticle's row keeps its column. A locked hold's marker blinks with its rung. The ball is the local horizon (blue sky, brown ground) in every nav mode and never shows more than a hemisphere. A radial-out hold no longer spins it at the pole.
+- **Each nav mode keeps its own trim and heading.** SURF and ORBIT share one pair, so a launch heading survives the switch to ORBIT. TGT, PORT and SITE each start at zero, and switching back restores what you left. This lasts for the session only.
+- **Known issues.** Several friends docked to one station at once is still open (`#1079`). A friend's Gateway that undocks comes home named `PPE`. Rebuilding a lost dock record can pick the wrong port if the stack turned since docking. Far-side surface-site and ghost marks can draw over a zoomed-in planet.
+
 ### v0.72.0
 
 Three looks on F8, and the Gateway and Europa Clipper on a Falcon Heavy (ADR 0072, ADR 0073; PRs `#1047`, `#1048`, `#1049`, `#1053`, `#1054`, `#1055` to `#1066`, `#1074`; closes `#779`, `#849`, `#1040` to `#1044`; tag `v0.72.0`). Save schema unchanged (25).

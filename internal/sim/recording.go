@@ -291,7 +291,7 @@ func recApsides(c *spacecraft.Spacecraft) (apo, peri, incDeg float64, ok bool) {
 	if c.Landed || c.Crashed || c.Altitude() < 1 {
 		return 0, 0, 0, false
 	}
-	el := orbital.ElementsFromState(c.State.R, c.State.V, c.Primary.GravitationalParameter())
+	el := orbital.ElementsFromStateInFrame(c.State.R, c.State.V, c.Primary.GravitationalParameter(), orbital.ReferenceFrameForPrimary(c.Primary))
 	if el.E >= 1 || el.A <= 0 {
 		return 0, 0, 0, false
 	}
@@ -306,7 +306,7 @@ func (w *World) rowFor(c *spacecraft.Spacecraft, event string) recorder.Row {
 	// thr reads thrust, not the lever: 0 unless the engine is firing.
 	thr := 0.0
 	if c.ActiveBurn != nil || c.ManualBurn != nil {
-		thr = c.EffectiveThrottle() * 100
+		thr = c.AsFlown().EffectiveThrottle() * 100
 	}
 	row := recorder.Row{
 		Sim: sim, TPlus: tp, TPlusKnown: known,

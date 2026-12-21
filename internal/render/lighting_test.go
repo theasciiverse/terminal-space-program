@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"strconv"
@@ -64,6 +65,40 @@ func TestSolarLightAntiSolarFloor(t *testing.T) {
 	got := l.FactorAt(0, 0, 32, 0, 0, 0, 1)
 	if math.Abs(got-nightFloor) > 1e-6 {
 		t.Errorf("anti-solar pixel factor = %v, want nightFloor %v", got, nightFloor)
+	}
+}
+
+// ADR 0075: the solid looks carry their own, darker floor; the zero value is
+// the dots floor. Both ends of the same geometry in one test.
+func TestSolarLightNightFloorPerLook(t *testing.T) {
+	dots := &SolarLight{SubSolarLatDeg: 0, SubSolarLonDeg: 180}
+	solid := &SolarLight{SubSolarLatDeg: 0, SubSolarLonDeg: 180, NightFloor: NightFloorSolid}
+	if got := dots.FactorAt(0, 0, 32, 0, 0, 0, 1); math.Abs(got-0.40) > 1e-6 {
+		t.Errorf("dots night factor = %v, want 0.40", got)
+	}
+	if got := solid.FactorAt(0, 0, 32, 0, 0, 0, 1); math.Abs(got-0.20) > 1e-6 {
+		t.Errorf("solid night factor = %v, want 0.20", got)
+	}
+	// Sub-solar pixel is full light under either floor (equal case).
+	day := &SolarLight{SubSolarLatDeg: 0, SubSolarLonDeg: 0, NightFloor: NightFloorSolid}
+	if got := day.FactorAt(0, 0, 32, 0, 0, 0, 1); math.Abs(got-1) > 1e-6 {
+		t.Errorf("solid sub-solar factor = %v, want 1", got)
+	}
+}
+
+// The Sun's latitude counts (#1118): every case above has it over the equator.
+// The disk centre is the point under the camera, so the Sun's height there is
+// plain arithmetic: 90 degrees less the angle between the two latitudes.
+func TestSolarLightUsesTheSunsLatitude(t *testing.T) {
+	mid := nightFloor + (1-nightFloor)*0.5 // on the terminator exactly
+	for _, tc := range []struct{ sunLat, camLat, want float64 }{
+		{60, -30, mid}, {-60, 30, mid}, {20, -70, mid},
+		{60, 60, 1}, {60, -60, nightFloor}, {-60, 60, nightFloor},
+	} {
+		l := &SolarLight{SubSolarLatDeg: tc.sunLat, SubSolarLonDeg: 40}
+		if got := l.FactorAt(0, 0, 3000, tc.camLat, 40, 0, 1); math.Abs(got-tc.want) > 1e-9 {
+			t.Errorf("sun over %v, camera over %v: factor %v, want %v", tc.sunLat, tc.camLat, got, tc.want)
+		}
 	}
 }
 
@@ -203,5 +238,104 @@ func TestNightSideStaysAboveFloor(t *testing.T) {
 	eclipsed := &SolarLight{SubSolarLatDeg: 0, SubSolarLonDeg: 0, EclipseFactor: 0.1}
 	if got := eclipsed.FactorAt(0, 0, 32, 0, 0, 0, 1); got > 0.15 {
 		t.Errorf("a fully eclipsed pixel factor = %.3f, want the 10%% umbra floor (darker than night)", got)
+	}
+}
+
+// Add caps each channel at 255 (the equal case included) and leaves bad input alone.
+func TestAddSumsAndCaps(t *testing.T) {
+	for _, c := range []struct{ a, b, want lipgloss.Color }{
+		{"#6B8E4E", "#102030", "#7BAE7E"},
+		{"#F0F0F0", "#0F1000", "#FFFFF0"}, // F0+0F is exactly FF; F0+10 caps
+		{"#f0a0b0", "#010203", "#F1A2B3"},
+		{"#6B8E4E", "#10203G", "#6B8E4E"},
+		{"6B8E4E", "#102030", "6B8E4E"},
+	} {
+		if got := Add(c.a, c.b); got != c.want {
+			t.Errorf("Add(%s, %s) = %s, want %s", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// shadeRef is Shade as it was before the by-hand hex path (strconv + fmt);
+// the optimised Shade must return the same string for every input.
+func shadeRef(c lipgloss.Color, f float64) lipgloss.Color {
+	f = clampF(f, 0, 1)
+	s := string(c)
+	if len(s) != 7 || s[0] != '#' {
+		return c
+	}
+	rv, errR := strconv.ParseUint(s[1:3], 16, 8)
+	gv, errG := strconv.ParseUint(s[3:5], 16, 8)
+	bv, errB := strconv.ParseUint(s[5:7], 16, 8)
+	if errR != nil || errG != nil || errB != nil {
+		return c
+	}
+	sc := func(v uint64) int {
+		out := int(math.Round(float64(v) * f)) // int(NaN) is 0 on arm64, MinInt64 on amd64; both clamp to 0
+		if out < 0 {
+			out = 0
+		} else if out > 255 {
+			out = 255
+		}
+		return out
+	}
+	return lipgloss.Color(fmt.Sprintf("#%02X%02X%02X", sc(rv), sc(gv), sc(bv)))
+}
+
+func TestShadeMatchesReference(t *testing.T) {
+	factors := []float64{0, 1, 0.5, 0.25, 0.123456, 0.999999, 0.5000001, 1e-9, 2, -1, math.NaN(), math.Inf(1), math.Inf(-1)}
+	for i := 0; i < 1000; i++ {
+		factors = append(factors, float64(i)/999)
+	}
+	hexd := "0123456789abcdefABCDEF"
+	for v := 0; v < 256; v++ {
+		for _, tpl := range []string{"#%02X%02X%02X", "#%02x%02x%02x", "#%02X%02x%02X"} {
+			c := lipgloss.Color(fmt.Sprintf(tpl, v, 255-v, (v*7)%256))
+			for _, f := range factors {
+				if got, want := Shade(c, f), shadeRef(c, f); got != want {
+					t.Fatalf("Shade(%q, %v) = %q, want %q", c, f, got, want)
+				}
+			}
+		}
+	}
+	for _, c := range []lipgloss.Color{"", "#", "#12345", "#1234567", "123456", "#12345G", "#GG0000", "#12 456", "#+12345", "red", "#ﬀ1234"} {
+		for _, f := range factors {
+			if Shade(c, f) != shadeRef(c, f) {
+				t.Fatalf("malformed %q f=%v: %q vs %q", c, f, Shade(c, f), shadeRef(c, f))
+			}
+		}
+	}
+	for _, a := range hexd {
+		for _, b := range hexd {
+			c := lipgloss.Color("#" + string(a) + string(b) + "8080")
+			if Shade(c, 0.37) != shadeRef(c, 0.37) {
+				t.Fatalf("digit pair %c%c differs", a, b)
+			}
+		}
+	}
+}
+
+var shadeSink lipgloss.Color
+
+// #1118: shadeReuse is Shade whatever colour it is offered to reuse, and it
+// hands the offered string back, allocating nothing, exactly when that string
+// is the answer; offered any other colour it must make a new one.
+func TestShadeReuseIsShadeAndReusesOnlyTheAnswer(t *testing.T) {
+	for _, c := range []lipgloss.Color{"#1F5F94", "#c8a06a", "#FFFFFF", "bad"} {
+		for _, f := range []float64{0, 0.2, 0.5, 1} {
+			want := Shade(c, f)
+			for _, prev := range []lipgloss.Color{"", "#000000", want} {
+				if got := shadeReuse(c, f, prev); got != want {
+					t.Errorf("shadeReuse(%q, %v, %q) = %q, want Shade's %q", c, f, prev, got, want)
+				}
+			}
+		}
+	}
+	answer := Shade("#1F5F94", 0.5)
+	if n := testing.AllocsPerRun(200, func() { shadeSink = shadeReuse("#1F5F94", 0.5, answer) }); n != 0 {
+		t.Errorf("offered the answer, shadeReuse allocated %v times a call, want 0", n)
+	}
+	if n := testing.AllocsPerRun(200, func() { shadeSink = shadeReuse("#1F5F94", 0.5, "#0F2F49") }); n != 1 {
+		t.Errorf("offered another colour, shadeReuse allocated %v times a call, want 1 (the new string)", n)
 	}
 }

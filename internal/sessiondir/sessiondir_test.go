@@ -38,9 +38,23 @@ func TestMetaRoundTrip(t *testing.T) {
 	if m.Version != MetaVersion {
 		t.Errorf("Version = %d, want %d", m.Version, MetaVersion)
 	}
+	if m.Version != 9 { // typed points (SiteFix, schema 27) need a v8 host to refuse the file
+		t.Errorf("MetaVersion = %d, want 9", m.Version)
+	}
 	if m.BodyCatalogHash == "" {
 		t.Error("catalog hash not stamped at init")
 	}
+	// a session.json from a newer build is refused, never read as ours
+	raw, _ := os.ReadFile(s.metaPath())
+	raw = []byte(strings.Replace(string(raw), `"version": 9`, `"version": 10`, 1))
+	if err := os.WriteFile(s.metaPath(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Meta(); err == nil || !strings.Contains(err.Error(), "newer than this build") {
+		t.Errorf("v10 session.json read = %v, want a newer-than-this-build refusal", err)
+	}
+	raw = []byte(strings.Replace(string(raw), `"version": 10`, `"version": 9`, 1))
+	_ = os.WriteFile(s.metaPath(), raw, 0o600)
 
 	if _, err := s.EnsureHost("jason"); err != nil {
 		t.Fatalf("EnsureHost: %v", err)
@@ -1060,6 +1074,20 @@ func TestPlayerLookRoundTripAndLegacyRow(t *testing.T) {
 	}
 	if p, _ := s2.FindPlayer("SHA256:eve"); p.Look != "solid-fine" {
 		t.Errorf("look after reopen = %q, want solid-fine", p.Look)
+	}
+	// F6's ground choice rides the same row (ADR 0080 decision 9).
+	if err := s2.SetGround("SHA256:nobody", "relief"); !errors.Is(err, ErrNotEnrolled) {
+		t.Errorf("SetGround unknown fp = %v, want ErrNotEnrolled", err)
+	}
+	if err := s2.SetGround("SHA256:eve", "relief"); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := s3.FindPlayer("SHA256:eve"); p.Ground != "relief" || p.Look != "solid-fine" {
+		t.Errorf("after reopen ground %q look %q, want relief and solid-fine", p.Ground, p.Look)
 	}
 	raw, _ := os.ReadFile(filepath.Join(dir, "session.json"))
 	var old struct{ Roster []struct{ Handle string } }

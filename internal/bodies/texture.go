@@ -1,6 +1,17 @@
 package bodies
 
-import "fmt"
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"image"
+	"image/png"
+	"io/fs"
+	"strings"
+	"sync"
+)
 
 // Texture is the optional data-driven surface-texture spec for a body
 // (ADR 0024). It replaces the hardcoded per-body Go shaders in
@@ -22,6 +33,35 @@ import "fmt"
 // Texture is excluded from bodies.CatalogHash: it is cosmetic, not
 // semantic, so it must never bump the hash and reject existing saves.
 type Texture struct {
+	// Map names an embedded equirectangular paletted PNG under systems/maps
+	// (ADR 0076): longitude -180..180 left to right, latitude 90..-90 top to
+	// bottom. When set, the engine paints each pixel from the map and the
+	// shape kinds are not used. Embedded bodies only (a user overlay cannot
+	// ship a map, so Validate rejects one there).
+	Map string `json:"map,omitempty"`
+
+	// MapImg and MapSum are the decoded map and the sha256 of its PNG bytes,
+	// filled by the embedded loader. Never serialised.
+	MapImg *image.Paletted `json:"-"`
+	MapSum string          `json:"-"`
+
+	// Pattern puts the invented light and dark ground on the map's classes
+	// up close (ADR 0080 decision 6), the first class as calm sea. A map
+	// body only: without Map it does nothing.
+	Pattern bool `json:"pattern,omitempty"`
+
+	// Relief names an embedded height map under systems/maps (ADR 0080
+	// decision 8): equirectangular like Map, grey, each level ReliefStep
+	// metres above the last (tools/genheights). Shading only: the ground
+	// stays a ball. ReliefImg is the decoded map, filled by the loader.
+	// Clouds puts the invented drifting clouds over the map (ADR 0080
+	// decision 7). A map body only.
+	Clouds bool `json:"clouds,omitempty"`
+
+	Relief     string      `json:"relief,omitempty"`
+	ReliefStep float64     `json:"reliefStep,omitempty"`
+	ReliefImg  *image.Gray `json:"-"`
+
 	// Base is the disk's underlying surface color (hex, e.g. "#6E5F50").
 	// Empty falls back to the body's Color.
 	Base string `json:"base,omitempty"`
@@ -128,6 +168,12 @@ func (t *Texture) Validate() error {
 	if t == nil {
 		return nil
 	}
+	if t.Map != "" && t.MapImg == nil {
+		return fmt.Errorf("texture: map %q is not available (maps ship only in the embedded catalog)", t.Map)
+	}
+	if t.Relief != "" && t.ReliefImg == nil {
+		return fmt.Errorf("texture: relief %q is not available (maps ship only in the embedded catalog)", t.Relief)
+	}
 	if !validHexColor(t.Base) {
 		return fmt.Errorf("texture: invalid base color %q", t.Base)
 	}
@@ -205,4 +251,81 @@ func validHexColor(s string) bool {
 		}
 	}
 	return true
+}
+
+// ErrBadMap marks a missing or malformed texture map.
+var ErrBadMap = errors.New("bad texture map")
+
+var (
+	mapCacheMu sync.Mutex
+	mapCache   = map[string]image.Image{} // by sha256 of the PNG bytes
+)
+
+// attachMaps loads and decodes every texture map and relief map the systems
+// name from systems/maps in fsys. A map must be a paletted PNG and a relief
+// map a grey one, both 2:1; any other state is a hard error naming the body
+// and the file, so a broken map can never ship as a blank planet. Decoded maps
+// are shared read-only.
+func attachMaps(fsys fs.FS, systems []System) error {
+	for _, s := range systems {
+		for _, b := range s.Bodies {
+			t := b.Texture
+			if t == nil {
+				continue
+			}
+			if t.Map != "" {
+				img, sum, err := loadMap(fsys, b.ID, t.Map)
+				if err != nil {
+					return err
+				}
+				p, ok := img.(*image.Paletted)
+				if !ok {
+					return fmt.Errorf("%w: body %s, map %q: not a paletted PNG", ErrBadMap, b.ID, t.Map)
+				}
+				t.MapImg, t.MapSum = p, sum
+			}
+			if t.Relief != "" {
+				img, _, err := loadMap(fsys, b.ID, t.Relief)
+				if err != nil {
+					return err
+				}
+				g, ok := img.(*image.Gray)
+				if !ok || t.ReliefStep <= 0 {
+					return fmt.Errorf("%w: body %s, relief %q: want a grey PNG and a reliefStep above 0", ErrBadMap, b.ID, t.Relief)
+				}
+				t.ReliefImg = g
+			}
+		}
+	}
+	return nil
+}
+
+func loadMap(fsys fs.FS, body, name string) (image.Image, string, error) {
+	fail := func(err error) error {
+		return fmt.Errorf("%w: body %s, map %q: %v", ErrBadMap, body, name, err)
+	}
+	if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+		return nil, "", fail(errors.New("map must be a file name under systems/maps"))
+	}
+	data, err := fs.ReadFile(fsys, "systems/maps/"+name)
+	if err != nil {
+		return nil, "", fail(err)
+	}
+	h := sha256.Sum256(data)
+	sum := hex.EncodeToString(h[:])
+	mapCacheMu.Lock()
+	img := mapCache[sum]
+	mapCacheMu.Unlock()
+	if img == nil {
+		if img, err = png.Decode(bytes.NewReader(data)); err != nil {
+			return nil, "", fail(err)
+		}
+		if w, h := img.Bounds().Dx(), img.Bounds().Dy(); w < 2 || w != 2*h {
+			return nil, "", fail(fmt.Errorf("size %dx%d is not 2:1", w, h))
+		}
+		mapCacheMu.Lock()
+		mapCache[sum] = img
+		mapCacheMu.Unlock()
+	}
+	return img, sum, nil
 }

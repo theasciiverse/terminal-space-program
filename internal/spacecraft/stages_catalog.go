@@ -31,6 +31,8 @@ type StageModule struct {
 	Name  string
 	Glyph string
 	Color string
+	// FullName is the VAB's name for a part whose Name is shorthand (Part.FullName).
+	FullName string
 	// Tier is a one-word configurator hint: "booster", "sustainer",
 	// "transfer", "payload", "tug". Purely descriptive.
 	Tier string
@@ -55,6 +57,7 @@ type StageModule struct {
 	launchSpriteWidthPx int
 	// diameterM is the published hull diameter in metres (ADR 0061); 0 = sprite rule.
 	diameterM float64
+	shape     string
 	// launchSpriteColor (v0.11.5-followup) overrides Color for the
 	// silhouette body / engine bell / taper / legs. Empty falls back
 	// to Color. Apollo-Stack family ships unified-palette overrides
@@ -214,10 +217,19 @@ func buildStageCatalog() map[string]StageModule {
 // the stage catalog and BuildStage operate on. The RCS pool is NOT carried
 // here — it is derived from dry mass at BuildStage time (the catalog
 // convention, via DefaultRCSLoadout), exactly as before the migration.
+// VABName is the name the VAB prints: the full name when the part has one.
+func (m StageModule) VABName() string {
+	if m.FullName != "" {
+		return m.FullName
+	}
+	return m.Name
+}
+
 func (p Part) toStageModule() StageModule {
 	tv, sl, vac, isp := p.engine()
 	return StageModule{
 		ID:                  p.ID,
+		FullName:            p.FullName,
 		Name:                p.Name,
 		Glyph:               p.Glyph,
 		Color:               p.Color,
@@ -234,6 +246,7 @@ func (p Part) toStageModule() StageModule {
 		launchSpriteRowsPx:  p.LaunchSpriteRowsPx,
 		launchSpriteWidthPx: p.LaunchSpriteWidthPx,
 		diameterM:           p.DiameterM,
+		shape:               p.Shape,
 		launchSpriteColor:   p.LaunchSpriteColor,
 		fuelType:            p.FuelType,
 		launchSpriteHasLegs: p.LaunchSpriteHasLegs,
@@ -341,6 +354,7 @@ func BuildStage(id string) (Stage, bool) {
 		LaunchSpriteRowsPx:   m.launchSpriteRowsPx,
 		LaunchSpriteWidthPx:  m.launchSpriteWidthPx,
 		DiameterM:            m.diameterM,
+		Shape:                m.shape,
 		LaunchSpriteColor:    m.launchSpriteColor,
 		FuelType:             m.fuelType,
 		LaunchSpriteHasLegs:  m.launchSpriteHasLegs,

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,8 +46,13 @@ func (a *App) currentAskContext() askContext {
 // top of every Update, so a tick, click or key after the change drops it
 // before anything can answer it.
 func (a *App) dropStaleAsks() {
-	if a.altBox.CapturingText() && a.altStamp != a.currentAskContext() {
-		a.altBox.Close()
+	if a.altStamp != a.currentAskContext() {
+		if a.altBox.CapturingText() {
+			a.altBox.Close()
+		}
+		if a.orbitView.SpacingPickerOpen() {
+			a.orbitView.CloseSpacingPicker()
+		}
 	}
 	if a.card == nil || !a.card.stamped {
 		return
@@ -72,6 +78,19 @@ const (
 	screenBoss     // boss key: full-screen fake developer shell (backtick from any screen).
 	screenSession  // v0.27 S6 / ADR 0034: multiplayer roster + invites, on `O`.
 )
+
+// openBodyInfo opens body info on the body your vessel is in the SOI of
+// (Jason, 2026-12-15); browsing another system it keeps the map cursor.
+func (a *App) openBodyInfo() {
+	if c := a.world.ActiveCraft(); c != nil && a.world.CraftVisibleHere() {
+		for i, b := range a.world.System().Bodies {
+			if b.ID == c.Primary.ID {
+				a.selectedBody = i
+			}
+		}
+	}
+	a.active = screenBodyInfo
+}
 
 // UndockGuestMsg and TransferControlMsg are cross-player-docking intents the
 // App emits up to the serve reporting wrapper, which owns the dock ledger
@@ -155,12 +174,20 @@ type App struct {
 	// marksCard is the `y` surface-marks card (ADR 0066 decision 6).
 	marksCard     *screens.SurfaceMarksCard
 	marksCardOpen bool
+
+	// lapCov is the whole-body coverage results by body, shared with the body
+	// info page and the orbit view; lapPending/lapAt gate the requests (ADR
+	// 0078 decision 5). Written on the Update goroutine only.
+	lapCov     map[string]*sim.CoverageLap
+	lapPending map[string]string
+	lapAt      map[string]time.Time
 	// card is the one question on screen (ADR 0054, #633): the quit prompt
 	// or a flight ask (end flight, transpose, deploy, quickload), drawn
 	// over the dimmed screen. nil = no question is up.
 	card     *appCard
 	// altBox is the L key's typed-altitude box (ADR 0059 decision 4); altStamp
-	// is what it was opened about, lastRaiseKm the altitude last typed.
+	// is what it, or L's comsat spacing list, was opened about, lastRaiseKm the
+	// altitude last typed.
 	altBox      *screens.AltitudeBox
 	altStamp    askContext
 	lastRaiseKm float64
@@ -238,6 +265,8 @@ type App struct {
 	guestSave func(*sim.World) error
 	// guestLookSave persists a guest's F8 look on their roster row.
 	guestLookSave func(settings.Look) error
+	// guestGroundSave persists a guest's F6 ground choice there too.
+	guestGroundSave func(settings.Ground) error
 	// recDir is where the Flight Recording files go (ADR 0062): the local
 	// saves dir's recordings/ by default, the session dir's per-player folder
 	// for a guest (SetRecordingsDir). recWorld is the World recording is
@@ -283,17 +312,13 @@ func New(scenario *sim.StartScenario) (*App, error) {
 		return nil, err
 	}
 	if scenario != nil {
-		// A custom start replaces the seed craft; the Earth-Moon lunar
-		// transfer-window adjust below is irrelevant (and wrong for a
-		// non-Earth / non-Sol start), so skip it.
+		// A custom start replaces the seed craft; the fresh-game view and
+		// date below are for the default Earth start, so skip them.
 		if err := w.ApplyStartScenario(*scenario); err != nil {
 			return nil, err
 		}
 	} else {
-		// Open a fresh game a few hours before the next ideal Moon-transfer
-		// window instead of the ~10 days out the J2000 epoch yields. A false
-		// return just keeps the J2000 start — never fatal.
-		w.AdjustStartForLunarTransferWindow(sim.DefaultLunarTransferLead)
+		w.OpenFreshGame()
 	}
 	th := DefaultTheme()
 	sth := screens.Theme{
@@ -306,6 +331,9 @@ func New(scenario *sim.StartScenario) (*App, error) {
 		Title:   th.Title,
 	}
 	orbitView := screens.NewOrbitView(sth)
+	if scenario == nil {
+		orbitView.OpenAtScale(2 * 7 / 1e6) // Earth close: the scale bar reads 1000 km over 7 cells
+	}
 	// Per-Chip visibility preferences (ADR 0010). A missing settings.json
 	// yields all-on defaults, preserving pre-0010 behaviour; parse/IO
 	// warnings were already surfaced by main before bubbletea took the
@@ -320,7 +348,11 @@ func New(scenario *sim.StartScenario) (*App, error) {
 	if d, err := save.SavesDir(); err == nil {
 		recDir = filepath.Join(d, "recordings")
 	}
+	bodyInfo := screens.NewBodyInfo(sth)
+	lapCov := map[string]*sim.CoverageLap{}
+	bodyInfo.Lap, orbitView.LapCov = lapCov, lapCov
 	return &App{
+		lapCov:     lapCov,
 		recDir:     recDir,
 		recFolders: recDir != "",
 		world:      w,
@@ -330,7 +362,7 @@ func New(scenario *sim.StartScenario) (*App, error) {
 		active:     screenOrbit,
 		orbitView:  orbitView,
 		launchView: screens.NewLaunchView(sth, orbitView),
-		bodyInfo:   screens.NewBodyInfo(sth),
+		bodyInfo:   bodyInfo,
 		help:       screens.NewHelp(sth),
 		maneuver:   screens.NewManeuver(sth),
 		altBox:     screens.NewAltitudeBox(sth),
@@ -369,14 +401,36 @@ func (a *App) SetGuestPersistence(sink func(*sim.World) error) { a.guestSave = s
 // Look is this seat's current look, for the serve layer's tests.
 func (a *App) Look() settings.Look { return a.orbitView.Settings().LookMode() }
 
+// Ground is the seat's F6 ground choice (ADR 0080 decision 9).
+func (a *App) Ground() settings.Ground { return a.orbitView.Settings().GroundMode() }
+
+// SetLookDefault sets the look a player with no saved look starts on (#1077).
+// Only the local player's launch calls it: a guest's look is on their roster
+// row and never follows the host's terminal.
+func (a *App) SetLookDefault(l settings.Look) {
+	s := a.orbitView.Settings()
+	s.LookDefault = l
+	a.orbitView.SetSettings(s)
+}
+
 // SetGuestLook gives a guest seat its saved look and the sink F8 writes
 // to (their roster row, ADR 0072 decision 6). The host's settings.json
 // look, loaded at construction, is replaced so a guest never inherits it.
 func (a *App) SetGuestLook(l settings.Look, save func(settings.Look) error) {
 	s := a.orbitView.Settings()
 	s.SetLook(l)
+	s.LookDefault = "" // a guest never starts on the host's terminal's look
 	a.orbitView.SetSettings(s)
 	a.guestLookSave = save
+}
+
+// SetGuestGround gives a guest seat its saved F6 ground choice and the sink F6
+// writes to (their roster row, like the look: ADR 0080 decision 9).
+func (a *App) SetGuestGround(g settings.Ground, save func(settings.Ground) error) {
+	s := a.orbitView.Settings()
+	s.GroundName = string(g)
+	a.orbitView.SetSettings(s)
+	a.guestGroundSave = save
 }
 
 // SetRecordingsDir points the Flight Recording files at dir (the serve layer,
@@ -483,6 +537,7 @@ func NewWithWorld(w *sim.World) (*App, error) {
 	}
 	a.world, a.resumed = w, true
 	a.world.SetEnabledMissionPrograms(enabledProgramsFromSettings(a.orbitView.Settings()))
+	a.world.CentreOnYourVesselInFollow()
 	return a, nil
 }
 
@@ -630,7 +685,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(burnMsgs) > 0 {
 			a.flashJoin(strings.Join(burnMsgs, " · "))
 		}
-		return a, sim.TickCmd(a.world.Clock.BaseStep)
+		return a, tea.Batch(sim.TickCmd(a.world.Clock.BaseStep), a.lapCoverageCmd())
+
+	case coverageLapMsg:
+		a.coverageLapLanded(m)
+		return a, nil
 
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
@@ -642,6 +701,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case screens.BurnExecutedMsg:
 		overBudget, overBy := false, 0.0
 		if a.world.ActiveCraft() != nil {
+			formDV := m.DV // before the refinement below
 			// v0.8.6 (b): if the form's iterate-for-target toggle was
 			// on, refine the commanded Δv via World.IterateBurnDV so
 			// the post-burn apsides match what an impulsive Δv at the
@@ -684,8 +744,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// silently disengaging. editedID stays 0 for a brand-new node,
 			// and stampNodeID then mints a fresh ID inside PlanNode.
 			var editedID uint64
+			var endPeriod float64
 			if m.EditingIdx >= 0 && m.EditingIdx < len(a.world.ActiveCraft().Nodes) {
-				editedID = a.world.ActiveCraft().Nodes[m.EditingIdx].ID
+				old := a.world.ActiveCraft().Nodes[m.EditingIdx]
+				editedID = old.ID
+				// A burn that ends on a period (#1169) keeps doing so unless the
+				// Δv or direction was changed; the form shows whole m/s ("%.0f").
+				if m.Mode == old.Mode && formDV == math.RoundToEven(old.DV) {
+					endPeriod = old.EndPeriodSec
+				}
 				a.world.ActiveCraft().Nodes = append(a.world.ActiveCraft().Nodes[:m.EditingIdx], a.world.ActiveCraft().Nodes[m.EditingIdx+1:]...)
 			}
 			switch {
@@ -706,6 +773,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					TargetCraftID:    m.TargetCraftID,
 					TargetGhostOwner: m.TargetGhostOwner,
 					AdvisoryKey:      m.AdvisoryKey, // #294 second-round review finding 6
+					EndPeriodSec:     endPeriod,
 				})
 			case m.Event != sim.TriggerAbsolute:
 				// v0.6.0: event-relative nodes go through PlanNode so
@@ -721,6 +789,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					TargetCraftID:    m.TargetCraftID,
 					TargetGhostOwner: m.TargetGhostOwner,
 					AdvisoryKey:      m.AdvisoryKey, // #294 second-round review finding 6
+					EndPeriodSec:     endPeriod,
 				})
 			case dur == 0:
 				// v0.9.3+: target-relative impulsive needs the bound
@@ -1011,7 +1080,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// which HUD section was clicked, just routes any
 				// HUD click to the info screen so the user has a
 				// pointer to the same view as `i`.
-				a.active = screenBodyInfo
+				a.openBodyInfo()
 			}
 		case screenPorkchop:
 			if depIdx, tofIdx, ok := a.porkchop.HitCell(m.X, m.Y); ok {
@@ -1039,6 +1108,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.cycleEmptyReadings()
 			case screens.SettingsActionCycleLook:
 				a.cycleLook()
+			case screens.SettingsActionCycleGround:
+				a.cycleGround()
 			case screens.SettingsActionCycleRecordingWindow:
 				a.cycleRecordingWindow()
 			case screens.SettingsActionCancel:
@@ -1139,8 +1210,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.chatOpen {
 			return a.handleChatKey(m)
 		}
-		// The target menu (ADR 0066) swallows every key but the warp keys.
-		if a.targetMenuOpen && !key.Matches(m, a.keys.WarpUp, a.keys.WarpDown, a.keys.CancelWarp) {
+		// The target menu (ADR 0066) swallows every key but the warp keys (a name or point field takes those too).
+		if a.targetMenuOpen && (a.targetMenu.TypingField() || !key.Matches(m, a.keys.WarpUp, a.keys.WarpDown)) { // `/` is the find line (ADR 0077); a field takes `.` as a decimal point
 			return a.handleTargetMenuKey(m)
 		}
 		if a.marksCardOpen && !key.Matches(m, a.keys.WarpUp, a.keys.WarpDown, a.keys.CancelWarp) {
@@ -1183,6 +1254,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// named trap).
 		if a.orbitView.RendezvousPickerOpen() {
 			return a.handleRendezvousPickerKey(m)
+		}
+		if a.orbitView.SpacingPickerOpen() {
+			return a.handleSpacingPickerKey(m)
 		}
 		// v0.7.3.3+: Esc on the orbit (home) view opens the splash
 		// menu. The menu owns the save / load / quit dispatch from
@@ -1258,6 +1332,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.cycleEmptyReadings()
 			case screens.SettingsActionCycleLook:
 				a.cycleLook()
+			case screens.SettingsActionCycleGround:
+				a.cycleGround()
 			case screens.SettingsActionCycleRecordingWindow:
 				a.cycleRecordingWindow()
 			case screens.SettingsActionCancel:
@@ -1320,6 +1396,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.active == screenManeuver {
 			if key.Matches(m, a.keys.Back) {
 				a.closeManeuverToOrbit()
+				return a, nil
+			}
+			// F8 cycles the Look on the planner's picture too (#1072).
+			if key.Matches(m, a.keys.Look) {
+				a.cycleLook()
+				return a, nil
+			}
+			if key.Matches(m, a.keys.Ground) {
+				a.cycleGround()
 				return a, nil
 			}
 			// ADR 0047 §3 / #428: clear-all moved off plain letters
@@ -1434,6 +1519,26 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return a, nil
 			}
 		}
+		// Body info and the mission ladder are not flight views (Jason,
+		// 2026-12-15): only their own keys work there. On body info ←/→ step
+		// the body (h/l too), and t / H / P act on the body shown.
+		if a.active == screenBodyInfo || a.active == screenMissions {
+			if a.active == screenBodyInfo {
+				switch m.String() {
+				case "right":
+					m = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}}
+				case "left":
+					m = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}}
+				}
+			}
+			own := key.Matches(m, a.keys.Back, a.keys.Help, a.keys.Save, a.keys.Load)
+			if a.active == screenBodyInfo {
+				own = own || key.Matches(m, a.keys.NextBody, a.keys.PrevBody, a.keys.CycleTarget, a.keys.PlanTransfer, a.keys.Porkchop)
+			}
+			if !own {
+				return a, nil
+			}
+		}
 		switch {
 		case key.Matches(m, a.keys.Help):
 			// Unreachable for Help itself (the block above and the
@@ -1464,7 +1569,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		case key.Matches(m, a.keys.BodyInfo):
 			if a.active == screenOrbit {
-				a.active = screenBodyInfo
+				a.openBodyInfo()
 			}
 			return a, nil
 		case key.Matches(m, a.keys.Maneuver):
@@ -1663,6 +1768,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.selectedBody = (a.selectedBody - 1 + n) % n
 			}
 			return a, nil
+		case a.world.ViewMode == sim.ViewChase && key.Matches(m, a.keys.PanLeft, a.keys.PanRight, a.keys.PanUp, a.keys.PanDown):
+			a.refuse("pan", "not in the chase view, { } swings it")
+			return a, nil
 		case key.Matches(m, a.keys.PanLeft):
 			a.orbitView.PanLeft()
 			return a, nil
@@ -1773,15 +1881,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// system via CycleSystem) — a session host read the dead
 			// key as broken. That guard now says why.
 			//
-			// K is NOT screenOrbit-gated: on main the dispatcher above
-			// this switch early-returns for every screen except
-			// screenOrbit/screenBodyInfo/screenMissions, so those are
-			// the only three active values that ever reach this case —
-			// and K has always planted from all three (no
-			// `a.active == screenOrbit` guard, unlike its sibling
-			// planning keys). Adding one here would silently narrow a
-			// working keybinding rather than fix a silent no-op; see
-			// #282 review discussion.
+			// Only the map reaches K: body info and the mission ladder
+			// take only their own keys (Jason, 2026-12-15).
 			//
 			// ADR 0045 S6 (#399): K became modal — a close, near-matched
 			// pair still plants directly (unchanged from v0.10.2); a
@@ -1841,6 +1942,20 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(m, a.keys.Look):
 			a.cycleLook()
 			return a, nil
+		case key.Matches(m, a.keys.Ground):
+			a.cycleGround()
+			return a, nil
+		case key.Matches(m, a.keys.Coverage):
+			a.toggleChip(settings.ChipCoverageNow)
+			switch s := a.orbitView.Settings(); {
+			case s.CoverageLap:
+				a.flash("coverage: over a lap")
+			case s.ChipEnabled(settings.ChipCoverageNow):
+				a.flash("coverage: now")
+			default:
+				a.flash("coverage: off")
+			}
+			return a, nil
 		case key.Matches(m, a.keys.Inspect):
 			// Inspect (ADR 0041 §3 / #346): step the identity highlight
 			// through what the map drew this frame. Orbit screen only —
@@ -1896,6 +2011,19 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				default:
 					a.toast("proximity view off — back on the map")
+				}
+			}
+			return a, nil
+		case key.Matches(m, a.keys.ChaseView):
+			if a.active == screenOrbit { // a ViewMode of the orbit screen's canvas, like the two above
+				entered, refusal := a.world.ToggleChaseView()
+				switch {
+				case refusal != "":
+					a.refuse("chase view", refusal)
+				case entered:
+					a.toast("chase view: [F4] goes back")
+				default:
+					a.toast(fmt.Sprintf("chase view off, back on the %s view", a.world.ViewMode.Label()))
 				}
 			}
 			return a, nil
@@ -2076,6 +2204,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					a.flash(reason)
 					return a, nil
 				}
+				// ADR 0074 decision 4: the same list as any docked stack. The
+				// friend's vessel releases through the ledger as before; the
+				// owner's own rows keep the shipped refusal.
+				if rows := a.world.SharedRows(a.world.ActiveCraftIdx); len(rows) > 0 {
+					a.askUndockShared(rows)
+					return a, nil
+				}
 				a.flash("releasing your partner's vessel…")
 				return a, func() tea.Msg { return ReleaseGuestMsg{} }
 			}
@@ -2094,6 +2229,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else if name, n, note, ok := a.world.BatchReleaseCard(idx); ok {
 					a.askReleaseBatch(name, n, note)
 				}
+			} else if rows := a.world.ReleaseRows(a.world.ActiveCraftIdx); len(rows) > 0 {
+				a.askUndock(rows)
 			} else if idx := a.world.ActiveCraftIdx; a.world.Undock(idx) {
 				// ADR 0063 §4: one seam opens; the released vessel follows the flown one.
 				a.flash("undocked from " + a.world.Crafts[idx+1].Name)
@@ -2462,6 +2599,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else {
 					a.flash("stage: cannot drop the only remaining stage")
 				}
+			case errors.Is(err, sim.ErrStageAtDock):
+				// space at a docking joint does nothing and says nothing (Jason, ADR 0074 settled 7)
 			case errors.Is(err, sim.ErrStageSolidsLit):
 				a.flash(err.Error()) // ADR 0058: the bare refusal, "boosters still burning"
 			default:
@@ -2477,13 +2616,30 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// review found the opposite: plain ↑ pans in every view, so
 			// the silence on shift+↑ reads as "the modifier is broken",
 			// not "not now". Refuse out loud like every sibling guard.
-			if a.world.ViewMode != sim.ViewTilted {
-				a.refuse("tilt", "only in the tilted view, [v] cycles")
-				return a, nil
-			}
 			delta := sim.ViewTiltThetaStep
 			if key.Matches(m, a.keys.TiltDown) {
 				delta = -sim.ViewTiltThetaStep
+			}
+			if a.world.ViewMode == sim.ViewChase {
+				lift, side := a.world.NudgeChaseLift(delta), "above"
+				if lift < 0 {
+					lift, side = -lift, "below"
+				}
+				a.flash(fmt.Sprintf("view: Chase %g° %s", lift, side))
+				return a, nil
+			}
+			if a.world.ViewMode != sim.ViewTilted && a.world.ViewMode != sim.ViewFollow {
+				a.refuse("tilt", "only in the follow or tilted view, [v] cycles")
+				return a, nil
+			}
+			if a.world.ViewMode == sim.ViewFollow {
+				// Follow's own lift above or below the orbit (Jason, 2026-12-14/15).
+				lift, side := a.world.NudgeFollowLift(delta), "above"
+				if lift < 0 {
+					lift, side = -lift, "below"
+				}
+				a.flash(fmt.Sprintf("view: Follow %g° %s your orbit", lift, side))
+				return a, nil
 			}
 			theta := a.world.NudgeViewTiltTheta(delta)
 			a.flash(fmt.Sprintf("view: Tilted %g°", theta))
@@ -2495,15 +2651,24 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// item-3 UX batch: same fix as the tilt keys above — refuse
 			// out loud outside ViewTilted instead of the old silent
 			// no-op. (Keys moved to { } by ADR 0052.)
-			if a.world.ViewMode != sim.ViewTilted {
-				a.refuse("yaw", "only in the tilted view, [v] cycles")
-				return a, nil
-			}
 			delta := sim.ViewTiltPhiStep
 			if key.Matches(m, a.keys.YawLeft) {
 				delta = -sim.ViewTiltPhiStep
 			}
-			phi := a.world.NudgeViewTiltPhi(delta)
+			if a.world.ViewMode == sim.ViewChase {
+				a.flash(fmt.Sprintf("view: Chase swung %g°", a.world.NudgeChaseYaw(delta)))
+				return a, nil
+			}
+			if a.world.ViewMode != sim.ViewTilted && a.world.ViewMode != sim.ViewFollow {
+				a.refuse("yaw", "only in the follow or tilted view, [v] cycles")
+				return a, nil
+			}
+			var phi float64
+			if a.world.ViewMode == sim.ViewFollow {
+				phi = a.world.NudgeFollowYaw(delta) // ADR 0079: its own offset
+			} else {
+				phi = a.world.NudgeViewTiltPhi(delta)
+			}
 			a.flash(fmt.Sprintf("view: yaw %g°", phi))
 			return a, nil
 		}
@@ -2620,6 +2785,7 @@ func (a *App) LoadSavePath(path string) error {
 
 func (a *App) adoptLoadedWorld(w *sim.World, id string) {
 	a.world, a.resumed = w, true
+	a.world.CentreOnYourVesselInFollow()
 	// The loaded world starts with the nil ("all enabled") default; re-apply
 	// the player's program toggles so a load respects them. v0.21 Slice 7.
 	a.world.SetEnabledMissionPrograms(enabledProgramsFromSettings(a.orbitView.Settings()))
@@ -2653,6 +2819,7 @@ const (
 	cardTranspose
 	cardDeploy
 	cardReleaseBatch
+	cardUndockList
 	cardRaise
 	cardStopRaise
 	cardSpread
@@ -2844,6 +3011,83 @@ func (a *App) askDeploy(name string) {
 	c.stamp, c.stamped = a.currentAskContext(), true
 }
 
+// askUndock raises the U list (ADR 0074 decision 4): every docked vessel but
+// the parent with the port it hangs on, the newest selected, enter undocks that
+// vessel with whatever hangs on it. One step: choosing a row is the question.
+func (a *App) askUndock(rows []sim.ReleaseRow) {
+	idx := a.world.ActiveCraftIdx
+	def, open := a.world.UndockDefaultRow(idx), 0
+	cr := make([]screens.CardRow, 0, len(rows)+1)
+	for i, r := range rows {
+		cr = append(cr, screens.CardRow{ID: strconv.Itoa(r.Comp), Label: r.Name + "  " + r.Port})
+		if r.Comp == def {
+			open = i
+		}
+	}
+	for _, r := range a.world.SIVBRows(idx) { // the S-IVB alone: "s" + the component
+		cr = append(cr, screens.CardRow{ID: "s" + strconv.Itoa(r.Comp), Label: r.Name + "  " + r.Port})
+	}
+	cr = append(cr, outRow("cancel"))
+	c := a.raiseCard(cardUndockList, screens.NewCard(a.screensTheme(), "Undock which vessel?", "", cr, open).OneStep(),
+		func(a *App, id string) (tea.Model, tea.Cmd) {
+			stage := strings.HasPrefix(id, "s")
+			k, err := strconv.Atoi(strings.TrimPrefix(id, "s"))
+			if id == rowOut || err != nil {
+				return a, nil
+			}
+			if idx := a.world.ActiveCraftIdx; stage {
+				if a.world.ReleaseSIVB(idx, k) {
+					a.flash("S-IVB released")
+					a.world.RecordAction(missions.ActionUndock) // ADR 0025 §7
+				}
+			} else if a.world.ReleaseVessel(idx, k) {
+				a.flash("undocked from " + a.world.Crafts[idx+1].Name)
+				a.world.RecordAction(missions.ActionUndock) // ADR 0025 §7
+			}
+			return a, nil
+		})
+	c.stamp, c.stamped = a.currentAskContext(), true
+}
+
+// askUndockShared is the U list on a stack carrying a friend's vessel (ADR 0074
+// decision 4). Choosing the friend's row releases it through the dock ledger
+// (ReleaseGuestMsg, as the single U did before); choosing one of your own rows
+// says what U said for it before: the friend releases a shared stack from
+// their seat.
+func (a *App) askUndockShared(rows []sim.SharedRow) {
+	cr := make([]screens.CardRow, 0, len(rows)+1)
+	guest := map[string]bool{}
+	for _, r := range rows {
+		id := strconv.Itoa(r.Comp)
+		guest[id] = r.Guest
+		label := r.Name
+		if r.Port != "" {
+			label += "  " + r.Port
+		}
+		cr = append(cr, screens.CardRow{ID: id, Label: label})
+	}
+	open := 0
+	for i, r := range rows {
+		if r.Guest {
+			open = i
+		}
+	}
+	cr = append(cr, outRow("cancel"))
+	c := a.raiseCard(cardUndockList, screens.NewCard(a.screensTheme(), "Undock which vessel?", "", cr, open).OneStep(),
+		func(a *App, id string) (tea.Model, tea.Cmd) {
+			if id == rowOut {
+				return a, nil
+			}
+			if !guest[id] {
+				a.flash(a.world.UndockRefusal(a.world.ActiveCraftIdx))
+				return a, nil
+			}
+			a.flash("releasing your partner's vessel…")
+			return a, func() tea.Msg { return ReleaseGuestMsg{} }
+		})
+	c.stamp, c.stamped = a.currentAskContext(), true
+}
+
 // askReleaseBatch raises the U card for a batch (ADR 0059 decision 3). It has
 // no undo, so the ▸ opens on the way out.
 func (a *App) askReleaseBatch(name string, n int, note string) {
@@ -2863,12 +3107,25 @@ func (a *App) askReleaseBatch(name string, n int, note string) {
 
 // startOrbitAltitude is the L key (ADR 0059 decision 4): a raise in progress
 // asks to stop; otherwise a vessel that could climb gets the altitude box,
-// and one that could not says why and opens nothing.
+// and one that could not says why and opens nothing. An ordinary engine gets the
+// comsat spacing list instead (#1169).
 func (a *App) startOrbitAltitude() {
 	idx := a.world.ActiveCraftIdx
 	c := a.world.ActiveCraft()
 	if c == nil {
 		a.flash("raise: no vessel")
+		return
+	}
+	if !sim.KeepsRaise(c) {
+		list, err := a.world.ComsatSpacing(0)
+		if err != nil {
+			a.flash(err.Error())
+			return
+		}
+		a.active = screenOrbit // the list is a chip on the map, as K's is
+		a.altStamp = a.currentAskContext()
+		a.orbitView.OpenSpacingPicker(list)
+		a.flash("comsat spacing: [←→] satellites, [↑↓] laps, Enter plan, Esc close")
 		return
 	}
 	// A member still waiting on its scheduled order is offered "raise this one"
@@ -3576,7 +3833,7 @@ func (a *App) capturingText() bool {
 	// "extend here" note — ADR 0044's review caught exactly this kind of
 	// omission (a new interactive surface never added here let the boss
 	// key fire mid-edit).
-	if a.orbitView.RendezvousPickerOpen() {
+	if a.orbitView.RendezvousPickerOpen() || a.orbitView.SpacingPickerOpen() {
 		return true
 	}
 	if a.altBox.CapturingText() {
@@ -4164,6 +4421,17 @@ func (a *App) toast(msg string) {
 // pre-TUI stderr line (v0.28 S3, ADR 0034).
 func (a *App) Toast(msg string) { a.toast(msg) }
 
+// saveSettings persists s to settings.json, flashing a failed write. A guest
+// never writes it: it is the host's file, so their change lasts the session.
+func (a *App) saveSettings(s settings.Settings) {
+	if a.guestSave != nil {
+		return
+	}
+	if err := settings.Save(s); err != nil {
+		a.flash(fmt.Sprintf("settings save failed: %v", err))
+	}
+}
+
 // toggleChip flips Chip c's visibility in the shared settings.Settings
 // and persists it to settings.json immediately (persist-on-toggle — no
 // apply button, the v0.13 slice-3 open question decided in favour of the
@@ -4173,15 +4441,13 @@ func (a *App) Toast(msg string) { a.toast(msg) }
 // applied, so the toggle still takes visible effect this session.
 func (a *App) toggleChip(c settings.Chip) {
 	s := a.orbitView.Settings()
-	s.SetChip(c, !s.ChipEnabled(c))
+	if c == settings.ChipCoverageNow {
+		s.CycleCoverage() // now -> over a lap -> off (ADR 0078 decision 5)
+	} else {
+		s.SetChip(c, !s.ChipEnabled(c))
+	}
 	a.orbitView.SetSettings(s)
-	// A guest never writes settings.json: it is the host's file.
-	if a.guestSave != nil {
-		return
-	}
-	if err := settings.Save(s); err != nil {
-		a.flash(fmt.Sprintf("settings save failed: %v", err))
-	}
+	a.saveSettings(s)
 }
 
 // enabledProgramsFromSettings maps the persisted Tutorial/Challenges toggles
@@ -4214,13 +4480,7 @@ func (a *App) toggleMissionProgram(tutorial bool) {
 	}
 	a.orbitView.SetSettings(s)
 	a.world.SetEnabledMissionPrograms(enabledProgramsFromSettings(s))
-	// A guest never writes settings.json: it is the host's file.
-	if a.guestSave != nil {
-		return
-	}
-	if err := settings.Save(s); err != nil {
-		a.flash(fmt.Sprintf("settings save failed: %v", err))
-	}
+	a.saveSettings(s)
 }
 
 // cycleAutosaveInterval advances the periodic-autosave interval to the
@@ -4234,9 +4494,7 @@ func (a *App) cycleAutosaveInterval() {
 	s := a.orbitView.Settings()
 	s.SetAutosaveIntervalMin(settings.NextAutosaveIntervalMin(s.AutosaveIntervalMinutes()))
 	a.orbitView.SetSettings(s)
-	if err := settings.Save(s); err != nil {
-		a.flash(fmt.Sprintf("settings save failed: %v", err))
-	}
+	a.saveSettings(s)
 }
 
 // cycleRecordingWindow advances the Flight Recording window and persists
@@ -4251,9 +4509,7 @@ func (a *App) cycleRecordingWindow() {
 	if a.world.Recording != nil {
 		a.world.Recording.SetWindowDays(s.RecordingWindow())
 	}
-	if err := settings.Save(s); err != nil {
-		a.flash(fmt.Sprintf("settings save failed: %v", err))
-	}
+	a.saveSettings(s)
 }
 
 // cycleEmptyReadings advances Empty readings (Full, Tidy, Compact) and
@@ -4263,9 +4519,7 @@ func (a *App) cycleEmptyReadings() {
 	s := a.orbitView.Settings()
 	s.SetEmptyReadings(settings.NextEmptyReadings(s.EmptyReadingsMode()))
 	a.orbitView.SetSettings(s)
-	if err := settings.Save(s); err != nil {
-		a.flash(fmt.Sprintf("settings save failed: %v", err))
-	}
+	a.saveSettings(s)
 }
 
 // cycleLook advances the Look (ADR 0072) and names the new one in a flash.
@@ -4290,6 +4544,28 @@ func (a *App) cycleLook() {
 	a.flash("look: " + s.LookMode().Label())
 }
 
+// cycleGround steps F6's ground pictures (ADR 0080 decision 9) and names the
+// choice in a flash; saved like the look: settings.json, or a guest's roster
+// row.
+func (a *App) cycleGround() {
+	s := a.orbitView.Settings()
+	s.SetGround(settings.NextGround(s.GroundMode()))
+	a.orbitView.SetSettings(s)
+	switch {
+	case a.guestSave == nil:
+		if err := settings.Save(s); err != nil {
+			a.flash(fmt.Sprintf("settings save failed: %v", err))
+			return
+		}
+	case a.guestGroundSave != nil:
+		if err := a.guestGroundSave(s.GroundMode()); err != nil {
+			a.flash("ground not saved on the roster")
+			return
+		}
+	}
+	a.flash("ground: " + s.GroundMode().Label())
+}
+
 // cycleLayout advances the keyboard layout to the next in cycle order and
 // persists it to settings.json immediately (ADR 0022) — mirroring
 // toggleChip's persist-on-change. The Settings value carried in orbitView is
@@ -4302,9 +4578,7 @@ func (a *App) cycleLayout() {
 	s := a.orbitView.Settings()
 	s.KeyboardLayout = string(a.layout)
 	a.orbitView.SetSettings(s)
-	if err := settings.Save(s); err != nil {
-		a.flash(fmt.Sprintf("settings save failed: %v", err))
-	}
+	a.saveSettings(s)
 }
 
 // flashLifetime is the one lifetime every Event Flash lives for (ADR
@@ -4494,6 +4768,41 @@ func (a *App) refreshRendezvousPickerLadder() {
 	a.orbitView.SetRendezvousPickerLadder(place, ladder, err)
 }
 
+// handleSpacingPickerKey routes every key while L's comsat spacing list is up,
+// so none reaches the flight controls. A refused row keeps the list open.
+func (a *App) handleSpacingPickerKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	count := 0
+	switch {
+	case key.Matches(m, a.keys.PickerLeft):
+		count = -1
+	case key.Matches(m, a.keys.PickerRight):
+		count = 1
+	case key.Matches(m, a.keys.PickerUp):
+		a.orbitView.MoveSpacingRow(-1)
+	case key.Matches(m, a.keys.PickerDown):
+		a.orbitView.MoveSpacingRow(1)
+	case m.Type == tea.KeyEnter:
+		if err := a.world.PlanComsatSpacing(a.orbitView.SpacingSelection()); err != nil {
+			a.flash(err.Error())
+			return a, nil
+		}
+		a.orbitView.CloseSpacingPicker()
+		a.flash("comsat spacing: 2 burns planted, [G] warps to each")
+	case key.Matches(m, a.keys.Back):
+		a.orbitView.CloseSpacingPicker()
+	}
+	if count != 0 {
+		n, _ := a.orbitView.SpacingSelection()
+		list, err := a.world.ComsatSpacing(max(n+count, 1)) // 1 reads as the smallest ring
+		if err != nil {
+			a.flash(err.Error())
+			return a, nil
+		}
+		a.orbitView.SetSpacingList(list)
+	}
+	return a, nil
+}
+
 // planRendezvousPickerSelection is Enter's action: plant the highlighted Lap
 // Ladder row. An unaffordable / unsafe / structurally-refused row keeps
 // the picker OPEN with the refusal flashed — a bad row must not eject the
@@ -4562,6 +4871,7 @@ func (a *App) View() string {
 		// under it (#599), so the legend stays.
 		base = a.formScreen("Body info", a.bodyInfoName(), a.bodyInfo.Render(a.world, a.selectedBody, a.width, flashH))
 	case screenManeuver:
+		a.maneuver.SetSettings(a.orbitView.Settings())
 		base = a.formTitled("Maneuver planner", a.maneuver.TitleContext(a.world), a.maneuver.Render(a.world, a.width, bodyH, a.selectedBody))
 	case screenPorkchop:
 		base = a.formScreen("Porkchop plot", a.porkchop.TitleContext(), a.porkchop.Render(a.world, a.width, flashH))
@@ -4619,6 +4929,7 @@ func (a *App) View() string {
 		base = a.cardOver(base, a.targetMenu.Render(), screens.CardW)
 	}
 	if a.marksCardOpen && a.card == nil {
+		a.marksCard.SetCoverageLap(a.orbitView.Settings().CoverageLap)
 		base = a.cardOver(base, a.marksCard.Render(a.orbitView.Settings().ChipEnabled), screens.CardW)
 	}
 	if a.card != nil {
@@ -5218,6 +5529,13 @@ func (a *App) handleTargetMenuKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.targetMenuOpen = false
 			a.commitTargetRow(r)
 		}
+	case screens.TargetMenuAddPoint:
+		if lat, lon, ok := a.targetMenu.PointLatLon(); ok {
+			if id, ok := a.world.AddPoint(lat, lon); ok {
+				a.targetMenu.Refresh(a.world)
+				a.targetMenu.SelectSite(id)
+			}
+		}
 	case screens.TargetMenuRename:
 		if r, ok := a.targetMenu.Row(); ok && a.world.RenameSite(r.SiteID, a.targetMenu.RenameText()) {
 			a.targetMenu.Refresh(a.world)
@@ -5249,9 +5567,11 @@ func (a *App) commitTargetRow(r sim.TargetRow) {
 	case sim.TargetCraft:
 		if _, idx, ok := a.world.CraftByID(r.CraftID); ok {
 			a.world.SetTargetCraft(idx)
+			a.world.SetTargetPort(r.Target.Port) // "" is auto: the vessel row; a port row aims there
 		}
 	case sim.TargetGhost:
 		a.world.SetTargetGhost(r.GhostOwner, r.CraftID)
+		a.world.SetTargetPort(r.Target.Port) // "" is auto: the vessel row; a port row aims there
 	case sim.TargetSite:
 		if r.GhostOwner != "" { // a partner's site (PARTNERS group)
 			a.world.SetTargetPartnerSiteLZ(r.GhostOwner, r.SiteID, r.LZ)

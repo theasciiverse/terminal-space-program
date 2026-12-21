@@ -481,6 +481,9 @@ func lifecycleCases() []lifecycleCase {
 			w.ToggleProximityView()
 			return w
 		}, func(t *testing.T, w *World) { w.ToggleProximityView() }, "proximity: off"},
+		{"chase on", mustWorld, func(t *testing.T, w *World) { w.ToggleChaseView() }, "chase: on"},
+		{"chase off", func(t *testing.T) *World { w := mustWorld(t); w.ToggleChaseView(); return w },
+			func(t *testing.T, w *World) { w.ToggleChaseView() }, "chase: off"},
 		{"undock", func(t *testing.T) *World {
 			w := newPortPair(t, "rcs-tug", "ntr-tug", 0.3, 0, 0).w
 			w.DockCrafts(0, 1)
@@ -803,6 +806,12 @@ func TestThrottleColumnReadsThrust(t *testing.T) {
 	if g := w.rowFor(c, "").ThrottlePct; g != 100 {
 		t.Errorf("burning at 100%%: thr = %v, want 100", g)
 	}
+	// #1138: a planted burn flies its own throttle, whatever the lever says.
+	c.ManualBurn, c.Throttle = nil, 0
+	c.ActiveBurn = &spacecraft.ActiveBurn{DVRemaining: 100, Throttle: 0.5}
+	if g := w.rowFor(c, "").ThrottlePct; g != 50 {
+		t.Errorf("planted burn at 50%% with the lever at 0: thr = %v, want 50", g)
+	}
 }
 
 // Guard 5: the plain minute name when free, -2 then -3 when taken (equal case:
@@ -1070,6 +1079,7 @@ func TestDeorbitPlantAndGroundUpdateRows(t *testing.T) {
 	}
 	c.Landing = &spacecraft.LandingAutopilot{Engaged: true, Phase: spacecraft.PhaseCoast, NavSeeded: true}
 	c.Crewed, c.Controllable = true, true
+	linkUp(w, c, true) // the row needs a link; the fixture used to have one by luck of where the Moon's lon 0 sat
 	w.updateNavOnLink(c)
 	if got := lastEv(t, path); !strings.HasPrefix(got, "ground update: ") {
 		t.Errorf("ground-update row = %q, want ground update: ...", got)
@@ -1432,5 +1442,42 @@ func TestLandingBurnRowAbsentOnAnUnmarkedLander(t *testing.T) {
 		if lit, total, ok := LandingEngines(c); lit != tc.want || ok != (tc.want > 0) || (ok && total != 9) {
 			t.Errorf("throttle %.4f phase %v: %d of %d ok=%v, want %d", tc.thr, tc.phase, lit, total, ok, tc.want)
 		}
+	}
+}
+
+// #949: the recorded incl is against the primary's equator, not the ecliptic.
+func TestRecordedInclinationIsEquatorial(t *testing.T) {
+	w := mustWorld(t)
+	c := w.ActiveCraft()
+	mu := c.Primary.GravitationalParameter()
+	r := c.Primary.RadiusMeters() + 250e3
+	v := math.Sqrt(mu / r)
+	frame := orbital.ReferenceFrameForPrimary(c.Primary)
+	for _, deg := range []float64{28.5, 90} { // 90: the boundary, a polar orbit
+		i := deg * math.Pi / 180
+		// Circular orbit of inclination i in the body-equatorial frame.
+		c.State.R = frame.ToWorld(orbital.Vec3{X: r})
+		c.State.V = frame.ToWorld(orbital.Vec3{Y: v * math.Cos(i), Z: v * math.Sin(i)})
+		_, _, inc, ok := recApsides(c)
+		if !ok || math.Abs(inc-deg) > 0.01 {
+			t.Errorf("incl = %.2f ok=%v, want %.2f (equatorial)", inc, ok, deg)
+		}
+	}
+	// The Sun stays ecliptic-relative: identity frame, no tilt applied.
+	for _, b := range w.System().Bodies {
+		if b.ID == "sun" {
+			c.Primary = b
+		}
+	}
+	if c.Primary.ID != "sun" {
+		t.Fatal("setup: no sun in the system")
+	}
+	r = 1e10
+	v = math.Sqrt(c.Primary.GravitationalParameter() / r)
+	i := 10 * math.Pi / 180
+	c.State.R = orbital.Vec3{X: r}
+	c.State.V = orbital.Vec3{Y: v * math.Cos(i), Z: v * math.Sin(i)}
+	if _, _, inc, ok := recApsides(c); !ok || math.Abs(inc-10) > 0.01 {
+		t.Errorf("heliocentric incl = %.2f ok=%v, want 10 (ecliptic)", inc, ok)
 	}
 }

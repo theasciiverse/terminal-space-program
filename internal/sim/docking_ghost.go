@@ -44,8 +44,21 @@ func GhostPortGeometry(g Ghost) PortGeometry {
 	if !pg.Known {
 		return pg
 	}
+	pg.Aimed = g.Aimed
+	pg.Side = SideDir(pg.Axis, g.RelPos, g.Vel)
 	for _, p := range g.Ports {
-		pg.Ports = append(pg.Ports, DockPort{Name: p.Name, End: "top", OffsetM: p.OffsetM})
+		switch {
+		case p.Docked != "": // a visitor is on it: a row in the t card, never a port to dock to
+		case p.End == "": // an older report: an open axial port
+			pg.Ports = append(pg.Ports, DockPort{Name: p.Name, End: "top", Key: "top", OffsetM: p.OffsetM, DirU: 1})
+		default:
+			pg.Ports = append(pg.Ports, DockPort{Name: p.Name, End: p.End, Key: GhostPortKey(p),
+				OffsetM: p.OffsetM, LateralM: p.LateralM, DirU: p.FaceU, DirL: p.FaceL})
+		}
+	}
+	to3 := func(u, l float64) orbital.Vec3 { return pg.Axis.Scale(u).Add(pg.Side.Scale(l)) }
+	for _, b := range g.Blocks {
+		pg.Blocks = append(pg.Blocks, HullBlock{to3(b.U0, b.L0), to3(b.U1, b.L1), b.W})
 	}
 	return pg
 }
@@ -57,13 +70,14 @@ func ghostPairGate(a *spacecraft.Spacecraft, g Ghost) (hasPort bool, portRangeM,
 	ga, gg := VesselPortGeometry(a), GhostPortGeometry(g)
 	// A ghost carries no attitude rate on the wire: its port point reads its
 	// stack-bottom velocity, ours includes the pivot.
-	relSpeedMS = portRelVelocity(a.State.V, a.AttitudeRate, ga, g.Vel, orbital.Vec3{}, gg).Norm()
+	i, j := PortPair(ga, a.State.R, gg, g.RelPos, -1)
+	relSpeedMS = portRelVelocity(a.State.V, a.AttitudeRate, ga, i, g.Vel, orbital.Vec3{}, gg, j).Norm()
 	if !ga.HasPort() || !gg.HasPort() || !ga.Known || !gg.Known {
 		return false, 0, relSpeedMS, 0
 	}
-	pa := ga.PortPoint(a.State.R, 0)
-	pg := gg.PortPoint(g.RelPos, 0)
-	return true, pg.Sub(pa).Norm(), relSpeedMS, PortAlignmentDeg(ga.Axis, gg.Axis)
+	pa := ga.PortPoint(a.State.R, i)
+	pg := gg.PortPoint(g.RelPos, j)
+	return true, pg.Sub(pa).Norm(), relSpeedMS, PortAlignmentDeg(ga.PortDir(i), gg.PortDir(j))
 }
 
 // ghostPairGateHolds is dockGateHolds for the active vessel and a ghost.
@@ -200,6 +214,7 @@ func (w *World) StepGhostCapture(eligible func(GhostRef) bool) (ref GhostRef, do
 	}
 	for _, g := range w.Ghosts {
 		r := GhostRef{g.Owner, g.CraftID}
+		g, _ = w.ghostByKey(r) // with the t card's port aim, as the running pull reads it (#1144)
 		if !w.ghostPairEligible(a, g) || !ghostPairGateHolds(a, g) {
 			continue
 		}
@@ -256,9 +271,10 @@ func (w *World) pullToGhost(a *spacecraft.Spacecraft, g Ghost) (GhostRef, bool) 
 	// position, so a turn after the measurement would move it again and leave
 	// the vessel a few millimetres short of the port at completion.
 	gg := GhostPortGeometry(g)
-	a.CurrentAttitudeDir = turnToward(a.CurrentAttitudeDir, gg.Axis.Scale(-1), frac)
+	i, j := PortPair(VesselPortGeometry(a), a.State.R, gg, g.RelPos, -1)
+	a.CurrentAttitudeDir = turnToward(a.CurrentAttitudeDir, pullerAxisFor(VesselPortGeometry(a), i, gg.PortDir(j).Scale(-1), a.State.R, a.State.V), frac)
 	ga := VesselPortGeometry(a)
-	gap := gg.PortPoint(g.RelPos, 0).Sub(ga.PortPoint(a.State.R, 0))
+	gap := gg.PortPoint(g.RelPos, j).Sub(ga.PortPoint(a.State.R, i))
 	a.State.R = a.State.R.Add(gap.Scale(frac))
 	if now.Sub(m.startedAt) < DockMagnetDuration {
 		return GhostRef{}, false
@@ -283,18 +299,6 @@ func (w *World) ghostMagnetPulls(c *spacecraft.Spacecraft) bool {
 	return w.ghostDock.magnet != nil && c != nil && c.ID == w.ghostDock.magnet.pullerID
 }
 
-// ghostHullSegment is a ghost's hull as the axis segment from the tail of its
-// bottom row to its nose, plus its width, from the reported shape.
-func ghostHullSegment(g Ghost) (p0, p1 orbital.Vec3, width float64, ok bool) {
-	pg := GhostPortGeometry(g)
-	if !pg.Known {
-		return orbital.Vec3{}, orbital.Vec3{}, 0, false
-	}
-	p0 = g.RelPos.Sub(pg.Axis.Scale(dockPortTipInsetM))
-	p1 = g.RelPos.Add(pg.Axis.Scale(pg.NoseM - dockPortTipInsetM))
-	return p0, p1, pg.WidthM, true
-}
-
 // CheckGhostBumps is checkBumps against the ghost slate: the active vessel
 // whose hull touches a friend's reported hull outside the gate bounces off it.
 // Only the active vessel is pushed, the ghost treated as immovable
@@ -310,6 +314,7 @@ func (w *World) CheckGhostBumps() {
 			continue
 		}
 		r := GhostRef{g.Owner, g.CraftID}
+		g, _ = w.ghostByKey(r) // aimed, so ghostBumpInGate agrees with the start loop (#1144)
 		key := ghostBumpKey{a.ID, r}
 		dr := a.State.R.Sub(g.RelPos)
 		// The 50 m zone is hull to hull (review finding 4), not anchor to
@@ -318,12 +323,12 @@ func (w *World) CheckGhostBumps() {
 			delete(w.ghostDock.bump, key)
 			continue
 		}
-		a0, a1, wa, okA := hullSegment(a)
-		g0, g1, wg, okG := ghostHullSegment(g)
-		if !okA || !okG {
+		sa := hullSegs(a)
+		sg := hullSegsOf(g.RelPos, GhostPortGeometry(g)) // the reported blocks, side visitors included
+		if len(sa) == 0 || len(sg) == 0 {
 			continue
 		}
-		touch, nh := hullContact(a0, a1, wa, g0, g1, wg)
+		touch, nh := segsTouch(sa, sg)
 		if !touch {
 			delete(w.ghostDock.bump, key)
 			continue

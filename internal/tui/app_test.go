@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"encoding/json"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/jasonfen/terminal-space-program/internal/orbital"
+	"github.com/jasonfen/terminal-space-program/internal/save"
 	"github.com/jasonfen/terminal-space-program/internal/settings"
 	"github.com/jasonfen/terminal-space-program/internal/sim"
 	"github.com/jasonfen/terminal-space-program/internal/spacecraft"
@@ -412,6 +416,7 @@ func TestYawKeysNudgePhi(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	oldOpening(a)
 	if a.world.ViewMode != sim.ViewTilted {
 		t.Fatalf("expected the default ViewTilted, got %v", a.world.ViewMode)
 	}
@@ -445,8 +450,31 @@ func TestYawKeysNudgePhi(t *testing.T) {
 	if a.world.ViewTilt.Phi != 355 {
 		t.Errorf("} in ViewTop mutated Phi to %v, want 355 (no-op)", a.world.ViewTilt.Phi)
 	}
-	if a.statusMsg != "yaw: only in the tilted view, [v] cycles" {
+	if a.statusMsg != "yaw: only in the follow or tilted view, [v] cycles" {
 		t.Errorf("statusMsg = %q, want the refusal", a.statusMsg)
+	}
+}
+
+// TestYawKeysTurnFollowView (ADR 0079): in the follow view { } turn it in 5
+// degree steps on World.FollowYaw, wrapping, flashing the yaw like Tilted, and
+// leave Tilted's own ViewTilt.Phi alone.
+func TestYawKeysTurnFollowView(t *testing.T) {
+	a, err := New(nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.world.ViewMode = sim.ViewFollow
+	pressRune(a, '}')
+	if a.world.FollowYaw != 5 || a.world.ViewTilt.Phi != 0 {
+		t.Errorf("after }: FollowYaw = %v, Phi = %v, want 5 and 0", a.world.FollowYaw, a.world.ViewTilt.Phi)
+	}
+	if a.statusMsg != "view: yaw 5°" {
+		t.Errorf("statusMsg = %q, want %q", a.statusMsg, "view: yaw 5°")
+	}
+	pressRune(a, '{')
+	pressRune(a, '{')
+	if a.world.FollowYaw != 355 {
+		t.Errorf("after { {: FollowYaw = %v, want 355 (wrap below zero)", a.world.FollowYaw)
 	}
 }
 
@@ -762,6 +790,48 @@ func TestEditedAdvisoryNudgeKeepsIdentityAndAutoWarpHonorsIt(t *testing.T) {
 	}
 }
 
+// A burn that ends on an orbital period (#1169) still does after Enter in the
+// planner, whatever else was edited, until its Δv or direction is changed.
+func TestEditedSpacingBurnKeepsItsPeriod(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		dv    float64
+		edit  func(*screens.BurnExecutedMsg)
+		keeps bool
+	}{
+		{"nothing changed", 253.4, func(*screens.BurnExecutedMsg) {}, true},
+		{"nothing changed, half a m/s", 252.5, func(*screens.BurnExecutedMsg) {}, true},
+		{"throttle", 253.4, func(m *screens.BurnExecutedMsg) { m.Throttle = 0.5 }, true},
+		{"event", 253.4, func(m *screens.BurnExecutedMsg) { m.Event, m.TriggerTime = sim.TriggerNextApo, time.Time{} }, true},
+		{"one m/s more", 253.4, func(m *screens.BurnExecutedMsg) { m.DV++ }, false},
+		{"direction", 253.4, func(m *screens.BurnExecutedMsg) { m.Mode = spacecraft.BurnRetrograde }, false},
+	} {
+		a, err := New(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := a.world.ActiveCraft()
+		a.world.PlanNode(sim.ManeuverNode{
+			Mode: spacecraft.BurnPrograde, DV: tc.dv, EndPeriodSec: 6000, PrimaryID: c.Primary.ID,
+			TriggerTime: a.world.Clock.SimTime.Add(time.Hour), AdvisoryKey: sim.AdvisoryKeySpacing,
+		})
+		a.maneuver.LoadNode(0, c.Nodes[0])
+		cmd, ok := a.maneuver.HandleKey(tea.KeyMsg{Type: tea.KeyEnter}, c.Nodes)
+		if !ok || cmd == nil {
+			t.Fatal("Enter did not commit")
+		}
+		msg := cmd().(screens.BurnExecutedMsg)
+		tc.edit(&msg)
+		a.Update(msg)
+		want := 0.0
+		if tc.keeps {
+			want = 6000
+		}
+		if n := a.world.ActiveCraft().Nodes; len(n) != 1 || n[0].EndPeriodSec != want {
+			t.Errorf("%s: nodes %+v, want one ending on period %v", tc.name, n, want)
+		}
+	}
+}
 
 // ADR 0063 §1: `A` holds the nose where it points, main engine or RCS (in
 // RCS an inertial "pulse" has no direction, so it sets the hold and fires
@@ -958,6 +1028,46 @@ func TestF8FlipsLookNamesItAndSavesForLocalPlayer(t *testing.T) {
 	}
 }
 
+// F6 (ADR 0080 decision 9) steps the ground pictures, names each step and
+// saves it, like F8; a guest's never reaches the host's settings.json.
+func TestF6StepsGroundNamesItAndSaves(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.orbitView.Settings().GroundMode() != settings.GroundAll {
+		t.Fatal("a fresh player does not start on clouds and relief")
+	}
+	for _, step := range []struct {
+		g     settings.Ground
+		flash string
+	}{{settings.GroundRelief, "ground: relief only"}, {settings.GroundClouds, "ground: clouds only"}, {settings.GroundNone, "ground: neither"}, {settings.GroundAll, "ground: clouds and relief"}} {
+		a.Update(tea.KeyMsg{Type: tea.KeyF6})
+		if got := a.orbitView.Settings().GroundMode(); got != step.g || a.statusMsg != step.flash {
+			t.Fatalf("after F6 ground %q flash %q, want %q %q", got, a.statusMsg, step.g, step.flash)
+		}
+		if saved, _ := settings.Load(); saved.GroundMode() != step.g {
+			t.Errorf("settings.json ground = %q, want %q", saved.GroundMode(), step.g)
+		}
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	g, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onRoster settings.Ground
+	g.guestSave = func(*sim.World) error { return nil }
+	g.SetGuestGround("", func(x settings.Ground) error { onRoster = x; return nil })
+	g.Update(tea.KeyMsg{Type: tea.KeyF6})
+	if g.orbitView.Settings().GroundMode() != settings.GroundRelief || onRoster != settings.GroundRelief {
+		t.Errorf("guest F6: ground %q, roster %q; want relief on both", g.orbitView.Settings().GroundMode(), onRoster)
+	}
+	if _, err := os.Stat(settings.Path()); !os.IsNotExist(err) {
+		t.Errorf("a guest's F6 wrote the host's settings.json (stat err %v)", err)
+	}
+}
+
 func TestF8InAGuestSessionNeverWritesTheHostsSettings(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	a, err := New(nil)
@@ -971,6 +1081,38 @@ func TestF8InAGuestSessionNeverWritesTheHostsSettings(t *testing.T) {
 	}
 	if _, err := os.Stat(settings.Path()); !os.IsNotExist(err) {
 		t.Errorf("a guest's F8 wrote the host's settings.json (stat err %v)", err)
+	}
+}
+
+// Every Settings change takes effect for a guest and stays out of the host's
+// settings.json; the same change by the local player writes it.
+func TestGuestSettingsChangesNeverWriteTheHostsFile(t *testing.T) {
+	for name, change := range map[string]func(*App){
+		"autosave interval": (*App).cycleAutosaveInterval,
+		"recording window":  (*App).cycleRecordingWindow,
+		"empty readings":    (*App).cycleEmptyReadings,
+		"keyboard layout":   (*App).cycleLayout,
+		"chip":              func(a *App) { a.toggleChip(settings.AllChips[0]) },
+		"missions":          func(a *App) { a.toggleMissionProgram(true) },
+	} {
+		for _, guest := range []bool{false, true} {
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			a, err := New(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if guest {
+				a.guestSave = func(*sim.World) error { return nil }
+			}
+			before, _ := json.Marshal(a.orbitView.Settings())
+			change(a)
+			if after, _ := json.Marshal(a.orbitView.Settings()); string(after) == string(before) {
+				t.Errorf("%s (guest %v): nothing changed", name, guest)
+			}
+			if _, err := os.Stat(settings.Path()); os.IsNotExist(err) != guest {
+				t.Errorf("%s (guest %v): settings.json stat err %v", name, guest, err)
+			}
+		}
 	}
 }
 
@@ -1001,5 +1143,498 @@ func TestF8InAGuestSessionSavesToTheRosterSink(t *testing.T) {
 	a.Update(tea.KeyMsg{Type: tea.KeyF8})
 	if a.statusMsg != "look not saved on the roster" {
 		t.Errorf("flash after failed save = %q", a.statusMsg)
+	}
+}
+
+// #1077: a brand-new default game opens in the Right view on 2000-02-24
+// 10:51:43 UTC, clock and rotation clock both; a loaded game, and a custom
+// start, keep the Tilted view and their own clock (ViewMode is not saved).
+func TestFreshGameOpensRightViewOnFeb24ButLoadedAndScenarioGamesDoNot(t *testing.T) {
+	want := time.Date(2000, time.February, 24, 10, 51, 43, 0, time.UTC)
+	fresh, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.world.ViewMode != sim.ViewRight {
+		t.Errorf("fresh game view = %v, want Right", fresh.world.ViewMode)
+	}
+	if !fresh.world.Clock.SimTime.Equal(want) || !fresh.world.Clock.RotationTime.Equal(want) {
+		t.Errorf("fresh game clock = %v / %v, want %v", fresh.world.Clock.SimTime, fresh.world.Clock.RotationTime, want)
+	}
+	// It centres on Earth, close: the scale bar reads 1000 km, and it still
+	// does after a look away and back (Zoom Memory keeps it).
+	if b, ok := fresh.world.FocusedBody(); !ok || b.EnglishName != "Earth" {
+		t.Errorf("fresh game focus = %+v, want Earth", fresh.world.Focus)
+	}
+	fresh.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	bar := func() bool { return strings.Contains(fresh.View(), "┤ 1000 km") }
+	if !bar() {
+		t.Errorf("fresh game scale bar does not read 1000 km")
+	}
+	earth := fresh.world.Focus
+	fresh.world.Focus = sim.Focus{Kind: sim.FocusCraft}
+	fresh.View()
+	if bar() {
+		t.Errorf("the 1000 km open leaked onto the vessel focus")
+	}
+	fresh.world.Focus = earth
+	if !bar() {
+		t.Errorf("back on Earth the scale bar no longer reads 1000 km")
+	}
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := w.Clock.SimTime
+	loaded, err := NewWithWorld(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loaded.world.FocusedBody(); ok {
+		t.Errorf("a loaded game opened focused on a body: %+v", loaded.world.Focus)
+	}
+	if loaded.world.ViewMode != sim.ViewFollow || !loaded.world.Clock.SimTime.Equal(t0) {
+		t.Errorf("a loaded game opened in view %v at %v, want Follow at its own clock %v", loaded.world.ViewMode, loaded.world.Clock.SimTime, t0)
+	}
+	custom, err := New(&sim.StartScenario{SystemName: "Lumen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if custom.world.ViewMode != sim.ViewFollow || custom.world.Clock.SimTime.Equal(want) {
+		t.Errorf("a custom start opened in view %v at %v, want Follow and not the fresh-game date", custom.world.ViewMode, custom.world.Clock.SimTime)
+	}
+}
+
+// #1077: the starting look. The default is the local launch's, a saved look
+// (saved "dots" included) beats it, it is never written to settings.json by
+// some other settings save, and a guest never takes it from the host.
+func TestStartingLookDefaultSavedLookAndGuests(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Look() != settings.LookDots {
+		t.Fatalf("before any default the look is %q, want dots", a.Look())
+	}
+	a.SetLookDefault(settings.LookSolidFine)
+	if a.Look() != settings.LookSolidFine {
+		t.Fatalf("nothing saved, default solid fine: look %q", a.Look())
+	}
+	if err := settings.Save(a.orbitView.Settings()); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(cfg, "terminal-space-program", "settings.json")); strings.Contains(string(raw), "look") {
+		t.Errorf("an unrelated settings save wrote the starting look: %s", raw)
+	}
+	g, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.SetLookDefault(settings.LookSolidFine) // the host's terminal
+	g.SetGuestLook("", func(settings.Look) error { return nil })
+	if g.Look() != settings.LookDots {
+		t.Errorf("a guest with no saved look got %q from the host, want dots", g.Look())
+	}
+	g.SetGuestLook(settings.LookSolidCoarse, func(settings.Look) error { return nil })
+	if g.Look() != settings.LookSolidCoarse {
+		t.Errorf("a guest's roster look = %q, want solid-coarse", g.Look())
+	}
+	// A saved "dots" wins over a terminal that would start solid.
+	if err := os.WriteFile(filepath.Join(cfg, "terminal-space-program", "settings.json"), []byte(`{"look":"dots"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetLookDefault(settings.LookSolidFine)
+	if d.Look() != settings.LookDots {
+		t.Errorf("saved dots lost to the terminal default: %q", d.Look())
+	}
+}
+
+// ADR 0074 settled 7 (Jason): `space` at a docking joint does nothing and
+// says nothing: no flash, nothing drops. Redundant with: none.
+func TestSpaceAtADockingJointDoesNothingAndSaysNothing(t *testing.T) {
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.world.SpawnCraft(sim.SpawnSpec{AltitudeM: 400e3}); err != nil {
+		t.Fatal(err)
+	}
+	a.world.DockCrafts(0, 1)
+	n := len(a.world.ActiveCraft().Stages)
+	a.statusMsg = ""
+	pressMsg(a, tea.KeyMsg{Type: tea.KeySpace})
+	if a.statusMsg != "" {
+		t.Errorf("flash %q, want none", a.statusMsg)
+	}
+	if got := len(a.world.ActiveCraft().Stages); got != n {
+		t.Errorf("stages %d -> %d: the refused press dropped something", n, got)
+	}
+}
+
+// gatewayWithDragon is an App flying a Gateway with a Dragon docked.
+func gatewayWithDragon(t *testing.T) *App {
+	t.Helper()
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.world.Crafts, a.world.ActiveCraftIdx = nil, -1
+	for _, id := range []string{"Gateway", "Dragon"} {
+		c, err := a.world.SpawnCraft(sim.SpawnSpec{LoadoutID: id, ParentBodyID: "earth", AltitudeM: 400e3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(a.world.Crafts) == 2 {
+			c.State.R, c.State.V = a.world.Crafts[0].State.R, a.world.Crafts[0].State.V
+		}
+	}
+	a.world.SetActiveCraftIdx(0)
+	a.world.DockCrafts(0, 1)
+	if len(a.world.Crafts) != 1 {
+		t.Fatal("setup: no dock")
+	}
+	return a
+}
+
+// ADR 0074 decision 4: U opens a list of the docked vessels (not the parent),
+// the newest selected; enter undocks that one, ↑ then enter another, the way
+// out changes nothing. Redundant with: none.
+func TestUndockListPicksTheVesselToPart(t *testing.T) {
+	a := gatewayWithDragon(t)
+	a, _ = pressUndock(t, a)
+	if a.card == nil || a.card.kind != cardUndockList {
+		t.Fatal("U raised no list")
+	}
+	if r := a.card.Render(); !strings.Contains(r, "PPE  axial 1") || !strings.Contains(r, "Dragon-1  axial 2") {
+		t.Errorf("list lacks the rows:\n%s", r)
+	}
+	pressMsg(a, tea.KeyMsg{Type: tea.KeyEsc})
+	if len(a.world.Crafts) != 1 || a.card != nil {
+		t.Fatalf("esc: %d vessels, card up %v", len(a.world.Crafts), a.card != nil)
+	}
+	a, _ = pressUndock(t, a)
+	pressMsg(a, tea.KeyMsg{Type: tea.KeyUp})
+	pressMsg(a, tea.KeyMsg{Type: tea.KeyEnter})
+	// the flown component is the spawned Gateway's first block, PPE: it keeps the slot
+	if len(a.world.Crafts) != 2 || a.world.Crafts[0].Name != "PPE" || a.world.Crafts[1].Name != "Gateway-1" || len(a.world.Crafts[1].DockedComponents) != 2 {
+		t.Errorf("up, enter: %d vessels, want PPE out and Gateway-1 (HALO + Dragon) staying", len(a.world.Crafts))
+	}
+	if a.statusMsg != "undocked from Gateway-1" {
+		t.Errorf("flash %q", a.statusMsg)
+	}
+}
+
+// Committing a port row aims at that port; committing the vessel row aims at
+// auto and forgets a port chosen before. Redundant with: none.
+func TestCommitTargetRowAimsAtThePortOrAuto(t *testing.T) {
+	a := gatewayWithDragon(t)
+	a.world.Crafts, a.world.ActiveCraftIdx = nil, -1
+	for _, id := range []string{"Gateway", "RCS-tug"} {
+		if _, err := a.world.SpawnCraft(sim.SpawnSpec{LoadoutID: id, ParentBodyID: "earth", AltitudeM: 400e3}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.world.SetActiveCraftIdx(1)
+	rows, _ := a.world.TargetMenu()
+	var vessel, port sim.TargetRow
+	for _, r := range rows {
+		if r.Group == sim.GroupVessels && !r.IsPort && r.Ports > 0 {
+			vessel = r
+		}
+		if r.IsPort && r.Docked == "" && port.Name == "" {
+			port = r
+		}
+	}
+	a.commitTargetRow(port)
+	if a.world.Target.Port == "" || a.world.Target.Port != port.Target.Port {
+		t.Fatalf("port row: Target.Port %q, want %q", a.world.Target.Port, port.Target.Port)
+	}
+	a.commitTargetRow(vessel)
+	if a.world.Target.Port != "" || a.world.Target.Kind != sim.TargetCraft {
+		t.Errorf("vessel row: Target %+v, want the vessel at auto", a.world.Target)
+	}
+}
+
+// #1071: a mouse click on the Settings Look row cycles the look (the key path
+// is covered by F8 and the row's own key tests). Red when the click handler's
+// SettingsActionCycleLook case is unwired.
+func TestSettingsLookRowClickCyclesTheLook(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	a.active = screenSettings
+	x, y := -1, -1
+	for row, line := range strings.Split(a.View(), "\n") {
+		if i := strings.Index(line, "Look (F8)"); i >= 0 {
+			x, y = len([]rune(line[:i])), row
+			break
+		}
+	}
+	if y < 0 {
+		t.Fatal("no Look row on the Settings screen at 140x40")
+	}
+	before := a.orbitView.Settings().LookMode()
+	a.Update(tea.MouseMsg{X: x, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if after := a.orbitView.Settings().LookMode(); after == before || after != settings.NextLook(before) {
+		t.Errorf("click on the Look row: look %q -> %q, want %q", before, after, settings.NextLook(before))
+	}
+}
+
+// ADR 0078 decision 5 review: the Settings row for coverage and the F3 `c` row
+// are one three-state setting, so a Settings toggle from the lap step lands on
+// off (tint gone), never on a chip-true state that keeps the lap tint.
+func TestSettingsCoverageRowSharesTheLapCycle(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	a.active = screenSettings
+	for i, c := range settings.AllChips {
+		if c == settings.ChipCoverageNow {
+			for ; i > 0; i-- {
+				a.Update(tea.KeyMsg{Type: tea.KeyDown})
+			}
+		}
+	}
+	state := func() [2]bool {
+		s := a.orbitView.Settings()
+		return [2]bool{s.ChipEnabled(settings.ChipCoverageNow), s.CoverageLap}
+	}
+	for i, want := range [][2]bool{{false, true}, {false, false}, {true, false}} { // lap, off, now
+		a.Update(tea.KeyMsg{Type: tea.KeySpace})
+		if got := state(); got != want {
+			t.Fatalf("Settings press %d: now,lap = %v, want %v", i+1, got, want)
+		}
+	}
+}
+
+// F7 cycles the coverage tint now -> over a lap -> off straight from the
+// flight view, the same three steps as F3 `c`, names the step and saves it.
+func TestF7CyclesCoverageTintFromTheMap(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	state := func(s settings.Settings) [2]bool {
+		return [2]bool{s.ChipEnabled(settings.ChipCoverageNow), s.CoverageLap}
+	}
+	if got := state(a.orbitView.Settings()); got != [2]bool{true, false} {
+		t.Fatalf("fresh player coverage now,lap = %v, want now", got)
+	}
+	for i, step := range []struct {
+		want  [2]bool
+		flash string
+	}{{[2]bool{false, true}, "coverage: over a lap"}, {[2]bool{false, false}, "coverage: off"}, {[2]bool{true, false}, "coverage: now"}} {
+		a.Update(tea.KeyMsg{Type: tea.KeyF7})
+		if got := state(a.orbitView.Settings()); got != step.want {
+			t.Fatalf("F7 press %d: now,lap = %v, want %v", i+1, got, step.want)
+		}
+		if a.statusMsg != step.flash {
+			t.Errorf("F7 press %d: flash %q, want %q", i+1, a.statusMsg, step.flash)
+		}
+		if saved, _ := settings.Load(); state(saved) != step.want {
+			t.Errorf("F7 press %d: settings.json now,lap = %v, want %v", i+1, state(saved), step.want)
+		}
+	}
+	if a.marksCardOpen {
+		t.Error("F7 opened the F3 card")
+	}
+}
+
+// #1072: F8 on the maneuver planner changes its picture (block glyphs in a
+// solid look) through the App's own View, not just the screen's setter.
+func TestF8ChangesTheManeuverPlannerPicture(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	a.active = screenManeuver
+	count := func() (braille, block int) {
+		for _, r := range a.View() {
+			switch {
+			case r >= 0x2801 && r <= 0x28FF:
+				braille++
+			case r == '█' || r == '▀' || r == '▄' || (r >= 0x1FB00 && r <= 0x1FBFF):
+				block++
+			}
+		}
+		return
+	}
+	if _, block := count(); block != 0 {
+		t.Errorf("dots look: %d block cells in the planner, want 0", block)
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyF8})
+	if braille, block := count(); block <= braille {
+		t.Errorf("solid look: braille=%d block=%d in the planner, want blocks to dominate", braille, block)
+	}
+}
+
+// A session opens in Follow, and Follow follows your vessel: a game saved
+// while focused on a body opens centred on the vessel, from the start-up
+// resume and from the Load menu alike (Jason, 2026-12-14).
+func TestOpeningAGameInFollowCentresYourVessel(t *testing.T) {
+	testStateDirs(t)
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Focus = sim.Focus{Kind: sim.FocusBody, BodyIdx: 3}
+	a, err := NewWithWorld(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.world.ViewMode != sim.ViewFollow || a.world.Focus != (sim.Focus{Kind: sim.FocusCraft}) {
+		t.Errorf("resumed game: view %v focus %+v, want Follow on your vessel", a.world.ViewMode, a.world.Focus)
+	}
+	a.world.Focus = sim.Focus{Kind: sim.FocusBody, BodyIdx: 3}
+	info, err := save.WriteNamed(a.world, "Focused on a body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.loadWorldByID(info.ID); err != nil {
+		t.Fatal(err)
+	}
+	if a.world.ViewMode != sim.ViewFollow || a.world.Focus != (sim.Focus{Kind: sim.FocusCraft}) {
+		t.Errorf("loaded game: view %v focus %+v, want Follow on your vessel", a.world.ViewMode, a.world.Focus)
+	}
+}
+
+// ADR 0078 decision 5: the lap grid runs in a Cmd; a result computed for a
+// relay set that has since moved is dropped, the older result stays up, and a
+// body with no relay never starts one.
+func TestLapCoverageCmdIgnoresOutdatedKey(t *testing.T) {
+	a, err := New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys := a.world.System()
+	moon := *sys.FindBody("moon")
+	for i, b := range sys.Bodies {
+		if b.ID == "moon" {
+			a.selectedBody = i
+		}
+	}
+	a.active = screenBodyInfo
+	if cmd := a.lapCoverageCmd(); cmd != nil {
+		t.Fatal("a Cmd for a body with no relay")
+	}
+	c := spacecraft.NewFromLoadout("Relay-Tug")
+	c.Primary, c.AntennaKind, c.AntennaRangeM, c.Controllable = moon, spacecraft.AntennaRelay, spacecraft.AntennaRangeRelayCislunar, true
+	c.State.R = orbital.Vec3{X: 4.7e6}
+	c.State.V = orbital.Vec3{Y: math.Sqrt(moon.GravitationalParameter() / 4.7e6)}
+	a.world.Crafts = append(a.world.Crafts, c)
+	a.world.EnsureCraftIDs()
+
+	run := func() coverageLapMsg {
+		a.lapAt["moon"] = time.Time{} // past the wall-clock gap
+		cmd := a.lapCoverageCmd()
+		if cmd == nil {
+			t.Fatal("no Cmd for a relay key with no result")
+		}
+		return cmd().(coverageLapMsg)
+	}
+	a.lapAt = map[string]time.Time{}
+	m1 := run()
+	a.lapAt["moon"] = time.Time{}
+	if a.lapCoverageCmd() != nil {
+		t.Error("a second Cmd while one is pending for the same key")
+	}
+	a.Update(m1)
+	if a.lapCov["moon"] != m1.res {
+		t.Fatal("the current result was not stored")
+	}
+	if a.lapCoverageCmd() != nil {
+		t.Error("a Cmd although the stored result is current")
+	}
+
+	// Relay moves 470 km: new key, new Cmd; it moves again before the result lands.
+	c.State.R = c.State.R.Scale(1.1)
+	m2 := run()
+	c.State.R = c.State.R.Scale(1.1)
+	a.Update(m2)
+	if a.lapCov["moon"] != m1.res {
+		t.Error("an outdated result replaced the stored one")
+	}
+	if _, pending := a.lapPending["moon"]; pending {
+		t.Error("the outdated Cmd is still marked pending")
+	}
+	m3 := run()
+	a.Update(m3)
+	if a.lapCov["moon"] != m3.res {
+		t.Error("the current result after the outdated one was not stored")
+	}
+}
+
+// ADR 0077 trial 1: with the `t` card up `/` opens the find line and warp
+// holds; `.` still warps; the find line makes the card capture text.
+func TestTargetMenuSlashFindsAndKeepsWarp(t *testing.T) {
+	a, err := New(nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	if !a.targetMenuOpen {
+		t.Fatal("t did not open the card")
+	}
+	a.world.Clock.WarpIdx = 4
+	a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	if a.world.Clock.WarpIdx != 4 || !a.targetMenu.CapturingText() || !a.capturingText() {
+		t.Errorf("after /: warp %d, find up %v, app captures %v; want 4, true, true",
+			a.world.Clock.WarpIdx, a.targetMenu.CapturingText(), a.capturingText())
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'.'}})
+	if a.world.Clock.WarpIdx == 4 {
+		t.Error("`.` stopped warping while finding")
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if !a.targetMenuOpen || a.targetMenu.CapturingText() {
+		t.Error("first esc should clear the find line and keep the card")
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if a.targetMenuOpen {
+		t.Error("second esc did not close the card")
+	}
+}
+
+// ADR 0078 decision 4: the point field takes `.` as a decimal point, so
+// `-89.5 0` types as written and the clock's warp does not move.
+func TestTargetMenuPointFieldTakesDecimalPoint(t *testing.T) {
+	a, err := New(nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	a.world.Clock.WarpIdx = 4
+	for _, r := range "p-89.5 0" {
+		a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if a.world.Clock.WarpIdx != 4 {
+		t.Errorf("a `.` in the point field moved warp to %d", a.world.Clock.WarpIdx)
+	}
+	if lat, lon, ok := a.targetMenu.PointLatLon(); !ok || lat != -89.5 || lon != 0 {
+		t.Errorf("field read %v %v ok=%v, want -89.5 0", lat, lon, ok)
+	}
+	n := len(a.world.Sites)
+	a.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(a.world.Sites) != n+1 || a.world.Sites[n].Name != "point -89.5 0" {
+		t.Errorf("enter did not make the point: %d sites, last %+v", len(a.world.Sites), a.world.Sites[len(a.world.Sites)-1])
+	}
+	if r, ok := a.targetMenu.Row(); !ok || r.Name != "point -89.5 0" {
+		t.Errorf("cursor not on the new point: %+v", r)
 	}
 }

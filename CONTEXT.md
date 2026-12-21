@@ -297,7 +297,8 @@ internal **Dock Seam** and **Fuse** marks and a role for the whole block: a
 the chain). The same catalog fragment as a **Design** plus `subassembly_role`,
 stored under `$XDG_CONFIG_HOME/terminal-space-program/subassemblies/`; seven
 ship (Comsat, Starlink, LM, CSM+LM, Dragon, Cargo Dragon, Orion) as embedded data a user file can replace by ID. A
-released payload block is named after the subassembly (`Comsat-1`).
+released payload block is named after the subassembly (`Comsat-1`), and so is
+a vessel that stages down to exactly a shipped block (`Gateway`, not `PPE`).
 _Avoid_: Design (a whole vehicle the spawn form lists), Part (one catalog
 stage), Module, Block, Kit, Bundle, Sub-assembly (hyphenated).
 
@@ -506,9 +507,9 @@ bottom-to-top from `Stages[0]` (lowest in screen, firing engine) to
 `CurrentAttitudeDir` projected into the chase-cam basis — so a
 gravity-turned rocket leans smoothly at any pitch (braille dots are
 direction-agnostic, so no glyph-rotation problem). Per-Stage identity
-reads from color + height + width; the LUT's body-fixed
-`SetCellOverlay` glyphs are cleared at rocket-pixel cells so the
-braille dots show through at the pad.
+reads from color + height + width. The launch view draws the **Turned
+hull** since ADR 0080 slice 2; the silhouette's code stays until that has
+been flown, and the VAB still uses it.
 
 The Vessel's position is the bottom of the stack (row 0 at the anchor), so
 the nose, and the **Docking Port**, sit `rows x 1.5 m` along
@@ -523,7 +524,7 @@ zoom), not derived from real metres. Zero `LaunchSpriteRowsPx` means
 (the pre-v0.11.5 universal width). Practical width range [1, 5].
 The sprite's width is stylised for the launch chase-cam and the VAB (floored
 at 4 sub-pixels, #424); it is not the hull's width. The **Hull diameter** is,
-and the **Proximity View** draws each stage at that width instead of the
+and the **Turned hull** draws each stage at that width instead of the
 sprite's.
 
 **Hull diameter** (ADR 0061):
@@ -669,9 +670,23 @@ _Avoid_: Hover, Selection.
 How every picture the game draws turns its pixels into characters. **Dots** is braille and draws in
 any terminal. **Solid, coarse** and **Solid, fine** draw filled areas (a Body's disk, a hull, the
 ground, the navball) as solid squares with two colours a cell, at 3 or 4 rows a cell; lines stay
-dots. The player flips it with F8 and it is theirs alone. A look the terminal cannot draw shows
+dots, except the player's own current orbit, which is solid all the way round and cut only where a
+disk covers it. The player flips it with F8 and it is theirs alone; with none saved a new player
+starts on solid fine in terminals known to draw it (Ghostty, kitty, foot, Rex), dots elsewhere and
+in tmux or screen, never solid coarse; a guest's look is on their roster row. A look the terminal cannot draw shows
 boxes; the game does not detect this.
 _Avoid_: glyph set, render mode, theme, font.
+
+**Turned hull** (ADR 0080):
+A Vessel drawn as a solid shape at true size from the camera's angle: foreshortened, engines from
+behind, its sunlit side bright. The map, the **Proximity View**, the launch view and the **Chase view** all draw it, in
+place of the arrow or glyph once it is 6 dots long (3 cells in the Proximity View). Each part's
+outside (its outline and its big pieces: nozzles, wings, legs, fins) is data in `shapes.json`,
+taken from published figures; a part with none is a plain cylinder. Solar wings and legs stay
+folded while the part rides on another, and wings turn to the Sun. It moves nothing: docking ports,
+drag and masses come from the part, never from the picture. Ghosts are still arrows on the map, and plain grey cylinders of their
+reported size in the Proximity View.
+_Avoid_: model, mesh, 3D vessel; Launch Sprite (the VAB's flat picture), Hull outline.
 
 **Line Class** (ADR 0041):
 Which of three families a drawn trajectory belongs to, carried by line
@@ -683,7 +698,7 @@ identity. The active Vessel's Real orbit is its own yellow (the Vessel
 marker's colour) and the Target's is TARGET green (2026-10-10; the active
 orbit was pale slate, which read as Earth's atmosphere edge at a low
 orbit). Solid ink (Real orbits, Vessels, markers) wins any cell it shares
-with a body's disk, its atmosphere halo, the launch view's lit horizon line,
+with a body's disk, the launch view's lit horizon line,
 or Scenery, so a line crossing a planet stays a line in its own colour: the
 cell shows only the line's dots, and the planet keeps every cell and dot the
 line does not touch (no dark border; Jason 2026-10-10, GM Q5). Dotted and
@@ -697,6 +712,14 @@ a background colour on every cell of the canvas (haze at the horizon fading
 to deep blue overhead, black past the atmosphere's Cutoff Altitude, none over
 an airless Body), so every dot of every class draws over them unchanged and a
 dashed climb path keeps its cells.
+On the map the air is the haze on a body's disk edge (its texture's `limbTint`),
+in every look; there is no ring outside the body (#1077). The Landing View draws
+the launch view's haze above its ground line, tinted by real height over the
+ground (haze at the ground, black at the Cutoff Altitude, nothing above or below,
+not by your own altitude, never a tint darker than a dark terminal, the legend
+row clear; air taller than the canvas is stretched to its top). Air under one
+cell tall is not tinted: the ground line is drawn in the haze colour instead
+(a cell and up is tint, with the grey line).
 In a solid look a line over a body shows with the body behind it.
 _Avoid_: Line type, Stroke.
 
@@ -717,12 +740,20 @@ the Target, and separate slots are what let the jump out and back restore
 the map's own multiplier untouched. The Proximity slot zooms the side
 picture only; the **Centerline scope** has no zoom.
 
+**Chase view** (ADR 0080):
+The perspective scene behind and above your Vessel, looking along its travel: over the ground when
+low, round the orbit when high, and along its heading on the pad. It keeps the way it last went through
+a hover or a touchdown. The ground runs to a curved horizon under the body's own air; your own orbit
+runs ahead until the ground hides it; other Vessels round the same body stand where they are, each at
+the size its distance gives it. Toggled by `F4`; `{ }` swing the camera, `> <` raise and lower it,
+`+ -` move it. A ViewMode and a scene like the **Proximity View**, with its own **Zoom Memory** slot
+per Vessel: boxes, navball and flight keys are the map's.
+_Avoid_: chase-cam (the launch view's old nickname), follow view (a map projection).
+
 **Proximity View** (ADR 0043):
 The target-relative close-range ViewMode: the frame is pinned to the
 Target in LVLH orientation (orbital prograde screen-right, the primary
-screen-down), showing both hulls at true metre scale and true **Hull diameter** (each stage a
-filled rectangle of its length and width; the engine bell and legs belong to
-the launch view), the predicted relative drift path, range rings, and the
+screen-down), showing both vessels as **Turned hulls** at true scale, the predicted relative drift path, range rings, and the
 dock gate as a place on screen; a Target hull out of the picture's plane is
 drawn as a dotted **Hull outline**. The picture for the last kilometers that the world-frame
 OrbitView cannot hold steady. Entered and left by a toggling jump key
@@ -993,7 +1024,7 @@ arrows trim the nose instead (**Pitch Trim**).
 **Landing View** (ADR 0067):
 `o` with a **Site** or landed vessel targeted: the **Proximity View**'s
 horizon-frame sibling, a side picture through the track plane at the site
-(ground arc, the stop arc ending at `⊙`, `⚑` / `⌖`, the vessel sprite), the
+(ground arc under the air's haze over a body with air, the stop arc ending at `⊙`, `⚑` / `⌖`, the vessel sprite), the
 LANDING chip (`alt rate:`, `fwd vel:`, `lat vel:`, `stop:`, `twr:`,
 `throttle:`, `hold:`, `aim:`) and the OVERHEAD inset in the top-right corner
 (along-track true scale, cross axis on its own bar; `F2` hides it). The track
@@ -1013,10 +1044,13 @@ drops. Real term: Shuttle DAP `INRTL`. Not a planted-node mode.
 _Avoid_: Free drift, SAS off (TSP models no spin, so they would look the same).
 
 **NavMode**:
-The orientation the navball displays directions in. Five values:
-**NavOrbit** (frame of the active Vessel's current orbit), **NavSurface**
-(rotating frame of the Primary's surface — local up / horizon), **NavTarget**
-(target-relative frame, only meaningful when a TargetCraft Target is bound),
+What the navball's markers measure against. The ball itself is the local
+horizon in every NavMode (blue sky, brown ground, pitch above the horizon,
+compass heading), as in KSP; the mode only picks the velocity the prograde and
+retrograde markers use. Five values:
+**NavOrbit** (orbital velocity), **NavSurface**
+(velocity over the Primary's rotating surface), **NavTarget**
+(velocity relative to the target, only meaningful when a TargetCraft Target is bound),
 **NavPort** (the aimed **Docking Port**'s frame: in and out along its axis,
 up/down and left/right across its face; `;` offers it only when the Target
 has a port, the self-switch never enters it, and it drops to NavOrbit when
@@ -1414,7 +1448,7 @@ The player's control over which way an ascent goes. A commanded launch
 heading, default 090° (due east), nudged ±5° per tap with `↑` / `↓`
 (toward north / south) on the pad or mid-ascent, the same idiom as
 **Pitch Trim** (`←` / `→`); both work in every flight view, and `|`
-resets both trims. Holding `alt` makes any trim fine: `alt+↑` / `alt+↓`
+resets both trims. Each nav mode keeps its own pair (SURF and ORBIT share one; session-only for the modes not live). Holding `alt` makes any trim fine: `alt+↑` / `alt+↓`
 are 1° heading steps, `alt+←` / `alt+→` 1° pitch (and `alt+z` / `alt+x`
 1% throttle), so the exact heading a **Launch Window** names can be
 commanded. Persisted on the Vessel. The hold is steered onto the commanded
@@ -1964,18 +1998,24 @@ roles; the lead's identity (name, glyph, colour, Nodes, Burn, attitude
 mode) survives and the partner becomes a **Docked Component** stacked above
 the **Dock Seam**, drawn nose to the seam.
 
-Undocking releases the newest component in place, where its hull was drawn,
-pointing back along the seam, with a 0.05 m/s **Spring Release** shared by
+Undocking (ADR 0074) is a general release: `U` opens a list of every docked
+vessel but the **Parent** (also with only two joined), each with the port it
+hangs on, and the one chosen leaves with whatever is docked through it while
+the rest stays joined. It leaves in place, where its hull was drawn, pointing
+back along its seam, with a 0.05 m/s **Spring Release** shared by
 mass; the live per-stage fuel comes back with it (the legacy prorate applies
-only to pre-ADR-0009 saves). The flown vessel keeps its ID, and the released
-one gets the ID it docked with (so a target on it resolves again). The flown
-vessel resumes the hold it flew before the latch (`Inertial` when the record
-predates schema 20); the released one holds `Inertial`, so its port does not
-swing with the orbit while you back off. Composite-level state (Nodes, active Burn, Manual Burn,
-engine mode) is dropped on a two-piece split. The pair is held apart by the
+only to pre-ADR-0009 saves). The side holding the flown vessel keeps its ID,
+slot, target and hold, and the released one gets the ID it docked with (so a
+target on it resolves again). The flown vessel resumes the hold it flew before
+the latch (`Inertial` when the record predates schema 20); the released one holds
+`Inertial`, so its port does not swing with the orbit while you back off.
+Composite-level state (Nodes, active Burn, Manual Burn, engine mode) is dropped
+on a split. The pair is held apart by the
 **Re-arm Latch** until its ports clear 5 m or ten minutes pass, or `alt+u`
-clears it.
-_Avoid_: Mate / Demate, Fuse / Split, Couple / Decouple (collides with
+clears it. A stack shared with a friend lists the same rows; each seat may
+release only what it could before (the owner releases the friend's vessel
+through the dock ledger, the friend releases their own).
+_Avoid_: Demate (as the verb for this), Fuse / Split, Couple / Decouple (collides with
 **Stage** decoupling).
 
 **Composite**:
@@ -2028,19 +2068,21 @@ _Avoid_: Docking window (collides with launch / transfer windows, which are
 time intervals), Docking envelope, Docking threshold.
 
 **Docking Port**:
-A place on a Vessel where it can dock. Today every port is the nose, the
-top of the stack, the end away from the engine, and a Vessel has at most
-one (a list in the model, so stations may later carry several). A catalog
-part lists its `ports` and a composed stage gets one from the **Docking
-Port** component (a **Component** of kind structure); the ports are copied
-onto the runtime Stage when it is built and saved with it (schema 15), never
-looked up by name. A Vessel whose top stage has no ports cannot dock at all,
-and a loaded carrier has none until its last payload is deployed. A
-**Composite**'s port is its top component's. The port sits at the drawn nose
-(half a sprite row inside `rows x 1.5 m` from the Vessel's position, which is
-the bottom of its stack). On screen: `· port` on the VAB stage header,
+A place on a Vessel where it can dock, each one on a **Port End**. Most parts
+have the one at the nose (`top`, the end away from the engine) and the
+Gateway's HALO has four. A catalog part lists its `ports` and a composed stage
+gets one from the **Docking Port** component (a **Component** of kind
+structure); the ports are copied onto the runtime Stage when it is built
+and saved with it (schema 15), never looked up by name. A Vessel whose stages
+have no ports cannot dock at all, and a loaded carrier has none until its last
+payload is deployed. A **Composite** exposes the ports that are still free on
+any of its parts: a station with visitors on its sides still has its other
+ends. Any port mates with any port, no sizes. A port sits at the drawn end of its part
+(half a sprite row inside `rows x 1.5 m` from the Vessel's position at the
+nose; the radial ones on the part's side, in the orbit plane). On screen: `· port` on the VAB stage header,
 `port: nose` in the VAB's INSPECT, and a `○` on the hull in the Proximity
-View, TARGET green for the aimed one, your vessel's colour for yours.
+View, TARGET green for the aimed one, your vessel's colour for yours; every
+open port of the target is ringed and named there.
 _Avoid_: Docking node, Hatch, Clamp, Part (the catalog word), derived port
 (the pre-schema-15 rule).
 
@@ -2131,10 +2173,55 @@ current state with no inherited Nodes or Burns.
 
 Chained Docking flattens components: a Composite that Docks with
 another Composite produces a single flat `DockedComponents` list
-covering every original identity, not a nested tree.
+covering every original identity. Where each one sits is its **Mate**,
+not its list position, and which of its seams were made by docking in
+flight is its **Flight-Dock Mark**.
 _Avoid_: Component (bare, ambiguous — see Flagged ambiguities for
 the **Stage** / Component collision), Module (overloaded with stage
 modules in aerospace), Sub-vessel.
+
+**Port End**:
+One of the four named ends of a part where a **Docking Port** can sit: `top`
+(the nose, axial 1), `bottom` (axial 2), `side-a` (radial 1) and `side-b`
+(radial 2). The names are stable, so a port choice never dangles when ports
+fill or free up; the player-facing words are axial 1 and 2, radial 1 and 2.
+Radial ports lie in the orbit plane, where the flat Proximity View shows them.
+_Avoid_: Port index, Port number (a list position changes as ports fill).
+
+**Mate**:
+The record `DockedComponent.Mate{End, Host, HostEnd}` of which port of which
+other **Docked Component** one component hangs on. The components form a tree
+of Mates; the drawing (`DockLayout`) is derived from it, never stored. No Mate
+(nil) is the legacy chain: the component sits on the previous one's far end,
+top to top. Saved from schema 26; an older save reads every composite as the
+chain.
+_Avoid_: Link, Joint (a Dock Seam is the spawn-time marker; the seam of a
+docked pair is the Mate between two parts).
+
+**Flight-Dock Mark**:
+The ends of a **Docked Component** (`DockedEnds`) whose seam was made by two
+vessels docking in flight. It marks the end, not child or host, so it stays
+true when a release re-roots the tree. `space` never parts a seam that has the
+mark, the title's `+N docked` counts the marked seams, and a seam without the
+mark (a spawned stack or pack, a vessel's own stages) falls back to the older
+CraftID rule. Saved from schema 26.
+_Avoid_: Dock flag, Docked tag.
+
+**Parent**:
+The vessel of a **Composite** that keeps its name: the one with more ports,
+the one you were flying on a tie. A Dragon docking to `Gateway-1` is
+`Gateway-1`; each vessel that leaves gets its own name back. Only the name and
+the `U` list's missing row depend on it; the flown vessel's ID rule is
+unchanged.
+_Avoid_: Host (the Mate's word for the part another hangs on), Lead.
+
+**S-IVB Row**:
+The second row of the `U` list, `S-IVB only`, for a docked vessel still sitting
+on its S-IVB (a CSM docked to an LM on its S-IVB): it releases the S-IVB by
+itself and leaves the CSM and the LM docked. Keyed on the stage name `S-IVB`
+with stages above it in the same component; no other vessel's own stages gain
+a row.
+_Avoid_: Stage release (that is `space`).
 
 **Dock Event**:
 An HUD-flash record stashed on `World.LastDockEvent` when a Docking
@@ -2343,11 +2430,22 @@ drops the waiting orders and lets the climbing ones finish. Refused when
 the members are not in one plane (0.5°) or on one orbit, when one is
 already at the target (within 1 km), when one's raise would be refused,
 or when the campaign would exceed 60 days. Distinct from carrier-driven
-auto-phasing (the backlog item in which the carrier flies resonant orbits
-and drops engineless comsats with `Y`), which stays separate.
-_Avoid_: Auto-phasing (the carrier-driven backlog item), Deployment
+**Comsat Spacing**, where a chemical carrier flies phasing orbits and drops
+comsats one by one with `Y`.
+_Avoid_: Auto-phasing, Deployment
 (the release is one press; the Spread is the timing), Phasing (fine for
 the mechanism; the command is Spread), Constellation planner.
+
+**Comsat Spacing** (#1169):
+`L` on a Vessel with an ordinary engine: a list of lap counts, like the **Lap
+Ladder**, that plans the two burns moving a **Carrier** one slot round its own
+orbit so it can **Deploy** the next comsat there. Works on orbital period only:
+burn 1 ends at the *phasing period*, T x (mN + 1) / (mN) for N satellites and m
+laps, and burn 2 ends back at the ring's period, set by the first comsat this
+Carrier released on this orbit (`Spacecraft.DeployedBy`). Both are nodes with
+`EndPeriodSec` set. The comsats never burn.
+_Avoid_: Constellation planner (#1168, the idea of a fully automatic one),
+Spread (the electric **Batch** command).
 
 **Argon** (ADR 0059):
 The fifth `FuelType` (`argon`), the propellant of the `starlink` part's
@@ -3541,18 +3639,19 @@ Frame]] — see Flagged ambiguities.
 **ViewMode**:
 The world-level projection selector — which canvas projection the
 orbit and maneuver screens use to flatten 3D geometry onto the
-braille canvas. Eight values, two shapes (issue #348 §4, ADR 0043).
-Six are pure projections, cycled via `v` in this order: **ViewTilted**
-(the default — 3D-style perspective using the active Vessel's
+braille canvas. Ten values, two shapes (issue #348 §4, ADR 0043).
+Seven are pure projections, cycled via `v` in this order: **ViewFollow**
+(the default, ADR 0079), **ViewTilted**
+( 3D-style perspective using the active Vessel's
 perifocal basis with a player-tunable polar tilt and yaw),
 **ViewTop** (drop world Z), **ViewRight** (look from +X),
 **ViewBottom** (Top with Y inverted), **ViewLeft** (Right mirrored),
 **ViewOrbitFlat** (project onto the active Vessel's orbit plane) —
-per the **Camera Contract** (ADR 0021), none of these six ever picks
-the camera's center or zoom, only which projection. The other two —
+per the **Camera Contract** (ADR 0021), none of these ever picks
+the camera's center or zoom, only which projection. The other three —
 **ViewLaunch** (the chase-cam, auto-routed on pad launch, or
-player-jumped) and **Proximity View** — are scenes, not cycle stops:
-each is its own toggling jump key (`V`, `o`) that re-centres and
+player-jumped), **Proximity View** and the **Chase view** — are scenes, not cycle stops:
+each is its own toggling jump key (`V`, `o`, `F4`) that re-centres and
 re-scales the camera on entry as its own Framing Event, and pressing
 the key again returns to the map exactly as it was left. The v0.17.3
 **ViewTarget** and v0.18.0 **ViewSOIPass** modes — which also set

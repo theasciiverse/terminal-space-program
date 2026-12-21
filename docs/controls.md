@@ -47,7 +47,7 @@ trans-lunar injection; its docking port is the Command Module's nose. Press
 `space` once to drop the S-IVB, then `D` for the Apollo transposition. (The
 bare S-IVB is still in the spawn form and on the command line as `S-IVB-1`.) The left panel is the map:
 the Sun (or whatever you've focused on) in the middle, planets on their real
-orbits, and your vessel as a little chevron pointing the way it's moving. The
+orbits, and your vessel as a little chevron pointing the way it's moving (it sits in a small cross and blinks your orbit's yellow and pink, one colour a second). A new game opens in the Right view on 24 February 2000. The
 top row carries the date, `T+` (mission elapsed time since your vessel's
 liftoff; a dropped stage keeps the mission's) and the warp. The right-hand
 panel is your readout: what you're looking at, fuel and attitude, any burns
@@ -68,12 +68,12 @@ To go somewhere, say the Moon:
    `combined 4.12 / split 3.95 km/s → planted split`. Two burn markers appear:
    one to leave your orbit and one to capture at the Moon, each showing its Δv
    (the speed change it costs) and a countdown.
-3. Speed time up. From a fresh game the first burn is only a few hours out,
-   because a new game starts you shortly before the Moon lines up with your
-   orbital plane, the cheapest moment to leave. Deeper into a game, or after
-   loading a save, it can sit further out, since it always waits for that next
-   line-up. When the countdown hits zero the burn fires on its own; time warp
-   eases off around a burn so nothing gets skipped. Your path stretches out
+3. Speed time up. From a fresh game the first burn is about 12 days out: a
+   new game opens on a fixed date, and the planner waits for the next time the
+   Moon lines up with your orbital plane, the cheapest moment to leave. Deeper
+   into a game, or after loading a save, it can sit nearer or further out.
+   When the countdown hits zero the burn fires on its own; time warp eases off
+   around a burn so nothing gets skipped. Your path stretches out
    toward the Moon, still curving under Earth's gravity.
 4. The second burn fires near the Moon and drops you into a low orbit around
    it. (The porkchop plot, `P`, is for trips to other planets. For a moon of
@@ -157,10 +157,12 @@ On the Keyboard layout screen `←` / `→`, `Space` or `Enter` cycle the layout
 | `F1` or `?` | Toggle the help overlay. It opens on an index: "Your first flight" first, then every section with a note on when you would want it. `1`-`9` jump to a page (from a form's own page a jump also drops the way back, so `Esc` then goes to the index), `↑`/`↓` + `Enter` reach the rest, `Esc` goes back to the index (and closes from the index), `F1` closes from anywhere. Long pages scroll with `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`. `?` opens the same overlay as `F1` everywhere `F1` does. From a form (spawn, VAB, roster, planner, porkchop, missions, saves, settings, keyboard layout, the pause menu) it opens on that screen's own page; from body info and the map it opens the index, and `F1` or `Esc` puts you back exactly where you were: same field, any half-typed number or name kept. Inside a name or number box only `F1` opens it (`?` is a typed character there) |
 | `Enter` | Does the highlighted or typed thing; each screen's table says what. On the map it does nothing, except while `j` inspects |
 | `F2` | Declutter: hide all eight instrument boxes, the navball, the Centerline scope and the OVERHEAD inset together for a clean look at the orbit. Press again to restore. ENGINE and PROPELLANT stay up while an engine is lit, so fuel and a live burn are never hidden mid-burn |
-| `F8` | Look: cycles every picture through dots (braille, the default), solid coarse (3 rows a cell) and solid fine (4 rows a cell); the solid looks draw planets, moons, hulls and the navball as filled squares with two colours a cell, orbits stay dots. Your own choice, saved in settings; a flash names the look. A terminal that cannot draw the squares shows boxes: press `F8` again, or use a font that has them (Cascadia Mono, Iosevka, JuliaMono) |
+| `F6` | Ground: steps the solid looks' ground pictures through clouds and relief (the default), relief only, clouds only and neither, on every body; relief is the shading from real heights on the Moon, Mars and Earth, clouds are Earth's drifting invented clouds. Earth's close-up light and dark pattern is not part of it and always shows. Dots draws none of them. Your own choice, saved in settings like the look; a flash names it |
+| `F8` | Look: cycles every picture through dots (braille, the default), solid coarse (3 rows a cell) and solid fine (4 rows a cell); the solid looks draw planets, moons, hulls and the navball as filled squares with two colours a cell. Your own current orbit is solid all the way round (cut only where a planet or moon covers it); every other line stays dots. Your own choice, saved in settings; with none saved you start on solid fine in Ghostty, kitty, foot and Rex, and on dots everywhere else (tmux and screen included); a flash names the look. A terminal that cannot draw the squares shows boxes: press `F8` again, or use a font that has them (Cascadia Mono, Iosevka, JuliaMono) |
+| `F7` | Coverage tint: cycles the green tint on the body your `COVERAGE` notice is about (with no notice up, the body you are at, if relays and no ground station cover it) through now (where the ground is linked this instant), over a lap (three shades: always, part of the lap, never) and off, the same steps as `F3` `c`; a flash names the step. Saved in settings |
 | `` ` `` | **Boss key**: instantly swap the screen for a convincing fake developer shell. Type `exit`, `logout`, or `Ctrl+D` to come back where you left off. Left out of the `F1` overlay on purpose |
 | `Tab` | Switch star system (Sol first, then alphabetical: Alpha Centauri, Kepler-452, Lumen, TRAPPIST-1). A camera toggle only; vessels stay in the system they spawned in |
-| `i` | Body info screen for the body under the map cursor |
+| `i` | Body info screen, opening on the body you are in the SOI of. There `←`/`→` step the body (`h`/`l` too); flight keys do nothing there or on the mission ladder |
 | `M` | Mission ladder: program and objective progress, the active mission's checklist, and locked rungs with what unlocks them. Same as the `[Missions]` button. Flight School (the tutorial) is **on unless switched off**; the Challenge ladder stays opt-in; enable it in `[Menu]` → Settings |
 | `O` | Session roster (multiplayer). See [Multiplayer](#multiplayer) |
 
@@ -169,16 +171,17 @@ On the Keyboard layout screen `←` / `→`, `Space` or `Enter` cycle the layout
 | Key | Action |
 |---|---|
 | `shift+↑` `shift+↓` `shift+←` `shift+→` | Pan the map. The camera keeps following your focus, just displaced; `g` or any refocus snaps it back. The plain arrows are the flight trims (see Manual flight), in every flight view; a menu, the mission ladder, body info or the Rendezvous Planner picker keeps them while it is open |
-| `+` / `-` | Zoom in / out. Zoom is remembered per focus |
+| `+` / `-` | Zoom in / out. Zoom is remembered per focus. Close in on a vessel and its arrow becomes its hull, at true size and seen from your angle, down to 0.15 m a dot |
 | `f` / `F` | Cycle what the camera follows, forward / back (whole system → each body → your vessel). Focusing a body your trajectory passes fits the camera to its sphere of influence so the capture curve fills the canvas. Also the way back from spectating another player |
 | `g` | Snap a pan back onto what you're following; focus and zoom stay as they are |
 | `alt+s` | Reset the camera to the whole system (clears any pan) |
-| `v` | Cycle the projection: Tilted (default, a 3D-style perspective) → Top → Right → Bottom → Left → Orbit-flat. Two rows above the `view:` label read which way north points (`N ↑` up the screen, `N ⊙` toward you, `N ⊗` away; in Tilted and Orbit-flat a degree figure, `N ↑ 42°`, is how far north tilts out of the screen toward or away from you, 0° being flat on the screen, and it is not the orbit ring's `plane` angle) and how open your orbit ring looks (`plane ◠ 67° open`: 0° `─` is a flat line, 90° `○` a full circle); the maneuver planner shows the same cue. The camera re-frames once when focus, view, or system changes and otherwise stays where you put it |
-| `>` / `<` | Tilt the 3D view up / down (tilted view only). Camera only: a missed shift can move the view, never the vessel |
-| `{` / `}` | Yaw the 3D view left / right in 5° steps, wrapping (tilted view only) |
-| `o` | **Proximity view** for the last kilometres of a rendezvous: the target vessel sits dead centre, its direction of travel runs right, the planet is below, so you read your drift the way the physics works. Needs a vessel target; a `CLOSE RANGE` chip reminds you once within 35 km. The side picture takes the full width and draws both hulls at their real widths (a Dragon 4.0 m across, a tug 1.0 m; no engine bell or legs here), with a dotted corridor running 50 m out along the target's port axis; at the 140x40 design size the [Centerline scope](#docking) sits in its top-right corner, over the navball's twin slot. Below that size the scope is dropped. Both vessels' docking ports are marked `○` (theirs in target green, yours in your vessel's colour), a port line joins them with its length, and the chip gains `port:`, `misalign:`, `lateral:` and `hold:` rows (see [Docking](#docking)). A target hull that is further out of your plane (across the view's depth) than the two half-widths added is drawn as a dotted outline instead of a filled block, port mark kept; your own hull is always filled. The `range:` row reads one decimal under 10 m (`range: 1.0 m`) and whole metres from 10 m. The plain arrows still trim your vessel here; the PROXIMITY chip's `trim:` row and the bottom legend show it. Press again to return to the map as you left it. On a flag, a landed vessel or a parked partner `o` opens the **landing view** instead: the ground is a line, the target sits at the centre, and you fall in from the left along the dashed powered stop (flown at the 90% brake, or the autopilot's own while it brakes) that ends in a `⊙`; the entry fit frames the range to the target at 2.25 times (50 m floor) and then holds. The LANDING chip takes the PROXIMITY chip's place (41 cells): `range:`, `alt:`, `alt rate:`, `stop:`, `fwd vel:`, `lat vel:`, `lpd:`, `miss:`, `cross:`, `aim:`, `hold:`, `throttle:`, `rcs:`, `monoprop:`, with `twr:` (thrust over weight) under `throttle:`. The side picture shows no crossrange: `cross:` and `lat vel:` carry it, and the OVERHEAD inset in the top-right corner draws it (`F2` hides it); `fwd vel:` and `lat vel:` are measured against the track you entered the view on |
+| `v` | Cycle the projection: Follow (the view every session opens in, except a brand-new game, whose first screen is the Right view; the map centres your vessel and looks down at it from 35° above its orbit, so the orbit shows its curve (straight down once landed); your orbit runs left to right at the same angle all the way round, its north side up (landed: north up and east to the right, like a map); the camera rides round the body with you, so the ground streams beneath you; `f` / `F` still move the centre once you are in Follow) → Tilted (a 3D-style perspective) → Top → Right → Bottom → Left → Orbit-flat. Two rows above the `view:` label read which way north points (`N ↑` up the screen, `N ⊙` toward you, `N ⊗` away; in Tilted and Orbit-flat a degree figure, `N ↑ 42°`, is how far north tilts out of the screen toward or away from you, 0° being flat on the screen, and it is not the orbit ring's `plane` angle) and how open your orbit ring looks (`plane ◠ 67° open`: 0° `─` is a flat line, 90° `○` a full circle); the maneuver planner shows the same cue. The camera re-frames once when focus, view, or system changes and otherwise stays where you put it |
+| `>` / `<` | Tilt the view up / down in 5° steps: in Follow, the camera's angle above your orbit (35° to start, 0° looks straight down at the ground, 90° straight down on the orbit, below 0° up from under it to -90°); in Tilted, the 3D tilt. Camera only: a missed shift can move the view, never the vessel |
+| `{` / `}` | Turn the view left / right in 5° steps, wrapping (follow and tilted views; each keeps its own angle) |
+| `o` | **Proximity view** for the last kilometres of a rendezvous: the target vessel sits dead centre, its direction of travel runs right, the planet is below, so you read your drift the way the physics works. Needs a vessel target; a `CLOSE RANGE` chip reminds you once within 35 km. The side picture takes the full width and draws both hulls at their real widths (a Dragon 4.0 m across, a tug 1.0 m; no engine bell or legs here), with a dotted corridor running 50 m out along the target's port axis; at the 140x40 design size the [Centerline scope](#docking) sits in its top-right corner, over the navball's twin slot. Below that size the scope is dropped. Both vessels' docking ports are marked `○` (theirs in target green, yours in your vessel's colour), every open port of the target is ringed and named (the aimed one bright green), the vessels docked on a station are drawn on it, side visitors included, a port line joins them with its length, and the chip gains `port:`, `misalign:`, `lateral:` and `hold:` rows (see [Docking](#docking)). A target hull that is further out of your plane (across the view's depth) than the two half-widths added is drawn as a dotted outline instead of a filled block, port mark kept; your own hull is always filled. The `range:` row reads one decimal under 10 m (`range: 1.0 m`) and whole metres from 10 m. The plain arrows still trim your vessel here; the PROXIMITY chip's `trim:` row and the bottom legend show it. Press again to return to the map as you left it. On a flag, a landed vessel or a parked partner `o` opens the **landing view** instead: the ground is a line (over a body with air the air above it is tinted by its height over the ground, the launch view's haze at the ground fading to black at the atmosphere's cutoff altitude, whatever your own altitude; zoomed out until the air is under one cell tall, the ground line itself is drawn in the haze colour instead), the target sits at the centre, and you fall in from the left along the dashed powered stop (flown at the 90% brake, or the autopilot's own while it brakes) that ends in a `⊙`; the entry fit frames the range to the target at 2.25 times (50 m floor) and then holds. The LANDING chip takes the PROXIMITY chip's place (41 cells): `range:`, `alt:`, `alt rate:`, `stop:`, `fwd vel:`, `lat vel:`, `lpd:`, `miss:`, `cross:`, `aim:`, `hold:`, `throttle:`, `rcs:`, `monoprop:`, with `twr:` (thrust over weight) under `throttle:`. The side picture shows no crossrange: `cross:` and `lat vel:` carry it, and the OVERHEAD inset in the top-right corner draws it (`F2` hides it); `fwd vel:` and `lat vel:` are measured against the track you entered the view on |
+| `F4` | **Chase view**: a camera behind and above your vessel, looking where it is going, over ground that runs to a curved horizon. Your own orbit runs ahead until the ground hides it, other vessels are where they really are and as big as their distance makes them, and the scale bar reads at your vessel. Hovering or just landed it keeps facing the way you last went; on the pad it looks along your heading. `{` `}` swing the camera round the vessel, `>` `<` move it higher and lower, `+` `-` closer and farther, and zoomed in the view narrows too (about 67° to 25° across). Press again to go back to the view you came from. On a Mac keyboard F4 may need `fn` |
 | `V` | **Launch / surface view**: chase-cam on your active vessel with a curved horizon, pad marker, and breadcrumb trail, scaled tight at liftoff and pulled back high up. Lifting off routes you here automatically. Draws the targeted flag `⚑`. Press again to return to the map |
-| `F3` | **Surface marks** card: show or hide landed vessels (`v`), flags (`f`), wrecks (`w`), ships (`s`), partners' marks (`p`) and coverage now (`c`) on the map; `space` flips the highlighted row. Remembered in Settings. Only the map is filtered: the `t` menu still lists every site, and a mark you have targeted stays drawn |
+| `F3` | **Surface marks** card: show or hide landed vessels (`v`), flags (`f`), wrecks (`w`), ships (`s`), points `⚐` (`o`), partners' marks (`p`) and coverage now (`c`, which cycles now, over a lap, off) on the map; `space` flips the highlighted row. Remembered in Settings. Only the map is filtered: the `t` menu still lists every site, and a mark you have targeted stays drawn |
 | `j` | **Inspect**: each press steps a bright highlight onto the next thing drawn (bodies, vessels, other players' ghosts, planned burns, flags and wrecks, the closest-approach `✕`) and names it in a chip. One press past the last item clears it; `Esc` clears immediately. Clicking any orbit line or marker jumps the highlight there |
 | `Enter` | While inspecting: make the highlighted thing your target and clear the highlight. Works on vessels and other players, not just bodies. Things that can't be a target say so |
 
@@ -222,6 +225,7 @@ copilot's brake. See [multiplayer.md](multiplayer.md#rendezvous-warp).
 | `\|` | Clear the manual tip and the commanded heading (both trims back to 0); in the Port frame, clear the port-face trims; under `Site+ auto`, clear the aim |
 | planted burn | A burn planted as a node (`C`, `B`, `N`, the planner) ignores the pitch and heading trims and flies its node's direction, as the navball marker shows it; manual burns, RCS pulses and plain holds keep them |
 | `;` | Autopilot reference: Surface → Orbit → Target → Port → Site (Target needs a targeted vessel; Port needs that vessel, yours or a friend's, to have a docking port; Site needs a flag, wreck or landed vessel aimed on your primary and you off the ground; reaching Port or Site turns nothing, the flash reads `nav: PORT` / `nav: SITE`). It also switches itself: Surface → Orbit climbing through the upper atmosphere (Earth 51 km), Orbit → Surface coming back down. Press `;` to override; it is kept until the next crossing. Target, Port and Site are only ever chosen by hand: they never switch themselves, even right beside a target vessel |
+| trim per mode | Each nav mode keeps its own trim and heading; Surface and Orbit share one pair, so the launch heading survives the switch between them. Entering a mode loads its pair (zero the first time), leaving it keeps it for your return; the trims still bend a target hold. Not saved for the modes you are not in |
 | `q` in Site | The guidance nose hold (`hold: Site+ brake (SITE)`): the nose goes where the landing guidance says for the phase (brake and approach: the attitude that steers the stop onto the site; final: straight up, held, no lean; the throttle sinks and the arrows trim the nose as on `s`: `←` / `→` lean it 5° (`alt` 1°), the first `↑` / `↓` takes the cross axis from the guidance until `|`, which clears both trims and leaves the hold alone; the forecast behind `miss:` and `cross:` follows the trimmed nose), and nothing else. It never lights, cuts or throttles the engine, never caps warp and holds no rate of descent: those stay yours. `hold:` reads `Site+ wait` until the engine is lit, then `Site+ brake`, `approach`, `final`. A hold key (`w` `s` `a` `d` `e` `W` `S` `A`) replaces it; `b` and `z` `x` `Z` `X` work the engine and leave the hold; `q` again does nothing. `N` flies the whole landing. Refused with the fact: `site hold: ` and `N`'s target lines |
 | `e` in Site | Holds straight up (`hold: Site− (SITE)`), the landing's back-out attitude, with no guidance, as `e` is `Port−` in PORT. The arrows trim it. Under `N`, `e` is the sink click instead (next row) |
 | `←` `→` `↑` `↓` under `Site+ auto` | Under `N`'s autopilot the arrows move the aim, not the nose: `←` / `→` short / long along your track, `↑` / `↓` left / right across it, by range to the computer's site: 1 km a press beyond 50 km, 250 m inside that, 25 m inside 5 km (`alt` 10 m, 2.5 m inside 5 km); `aim:` on the LANDING chip reads the offset and the `⌖` moves with it; `|` re-aims the computer's site (clears the offset). Under the `q` nose hold the arrows trim instead |
@@ -255,18 +259,21 @@ a Port hold goes to Inertial with it.
 
 Two different things point at bodies. The **target** (`t` / `T`) is what you
 plan trips to and what the target readout describes. The **map cursor**
-(`h` / `l`) feeds the body info screen (`i`) and
-does not affect your travel target. On the body info screen itself, `t`
+(`h` / `l`) feeds the body info screen (`i`), which opens on the body
+you are in the SOI of and steps with `←` / `→`; neither affects your travel target. On the body info screen itself, `t`
 targets the body shown (not the next one in the cycle), after which `H`
 (transfer) and `P` (porkchop) plan to it; the star and the body you orbit
 refuse in one phrase.
 
 | Key | Action |
 |---|---|
-| `t` / `T` | Open the target menu / clear your target. The menu lists VESSELS, SITES on this body, PARTNERS and BODIES, nearest first inside each; a released batch is one row (its nearest member). The ▸ opens on the row one press used to take: your own primary is never offered, so from LEO it is the Moon and from lunar orbit it is Earth. `t` again or `enter` takes the highlighted row, `↑` / `↓` move it, `esc` closes it. Warp keys still work while it is open. On a site you own `r` renames it and `d` asks `delete / keep it`. Four zones ship with the game and are always listed, never renamed or deleted: `LC-13` at the Cape, `Kern LZ` at Kern Space Center, `Tranquility Base` and `Sinus Medii` on the Moon. TARGET and the LANDING chip name the **LZ** you hold (`LC-13 LZ-2`). On body info `t` still targets the body shown. `T` clears |
+| `t` / `T` | Open the target menu / clear your target. The menu lists VESSELS, SITES on this body, PARTNERS and BODIES, nearest first inside each; a released batch is one row (its nearest member). The ▸ opens on the row one press used to take: your own primary is never offered, so from LEO it is the Moon and from lunar orbit it is Earth. `t` again or `enter` takes the highlighted row, `↑` / `↓` move it, `esc` closes it. `.` and `,` still warp while it is open. On a site you own `r` renames it and `d` asks `delete / keep it`. Four zones ship with the game and are always listed, never renamed or deleted: `LC-13` at the Cape, `Kern LZ` at Kern Space Center, `Tranquility Base` and `Sinus Medii` on the Moon. TARGET and the LANDING chip name the **LZ** you hold (`LC-13 LZ-2`). On body info `t` still targets the body shown. `T` clears |
+| `/` (target menu) | Find: opens a find line in the title, `TARGET  find: sou▏`. The list narrows to the rows whose name contains the text, capitals ignored; the `… N more` fold lifts and empty groups go. Every printable key types (including `t r d + - p`), `backspace` deletes, `↑` / `↓` move, `enter` takes the highlighted row, `esc` clears the text and puts the full list back, a second `esc` closes the menu. `/` is cancel warp only with the menu shut |
+| `p` (target menu) | Point: opens `point: ▏`; type latitude then longitude in degrees, north and east positive (`-89.5 0`), `enter` makes a point named `point -89.5 0` on this body. Latitude must be -90 to 90; longitude wraps to -180 to 180; anything else keeps the field open. `esc` drops it. A point is a `⚐` site of yours: aim at it, read COVERAGE, plan onto it with `N` / `B`; `r` renames it, `d` deletes it; it has no LZs (`+` / `-` do nothing). Saved with the game and shared with partners like a flag. The Moon lists `south pole`, `north pole` and `Von Kármán` in every game, never renamed or deleted. While the find line is up `p` types a letter |
 | `r` / `d` (target menu) | On a site you own: rename it / delete it (asks first) |
 | `+` / `-` (target menu) | On a flag you own: `+` adds an LZ (nine at most), `-` takes the last one away unless a vessel stands on it or is flying to it; one LZ stays. Not on a wreck, a partner's site or a shipped zone. A partner sees your LZ count |
 | `←` / `→` (target menu) | On a site with more than one LZ: choose which, `auto` then `LZ-1` up. `N`, `B` and `enter` use it; a taken LZ can be chosen. Saved with the vessel |
+| `→` / `←` (target menu) | On a vessel with several ports (an arrow `▷`): `→` shows its ports under it, `←` folds them. A port says `open` or the name of the vessel docked there (dim, skipped by the cursor). `enter` on a port aims there, even if another is closer; `enter` on the vessel aims at the open port nearest your nose. Reopening the menu shows the port you chose, and a save keeps it (schema 26) |
 | `l` / `h` | Move the map cursor to the next / previous body |
 
 ### Planning burns
@@ -290,13 +297,13 @@ refuse in one phrase.
 | `n` | Open the [spawn form](#spawn-form-n) |
 | `[` / `]` | Switch which vessel you're flying |
 | `1`–`9` | Jump straight to vessel N (nothing happens if the slot is empty) |
-| `space` | Drop the bottom stage (only if there's more than one), instantly, on the pad too; the STAGES box names it (`▸ S-IC (1/3) [space]`) and a flash confirms what dropped. On a bare capsule with a parachute this arms the chute instead; it opens on its own 1.8 km above the ground (at once if armed lower). On an open chute `space` cuts it, for good, and the vessel lands on its engine. A Dragon drops its trunk first, then the next press arms the chute. Refused while lit solid boosters burn (`boosters still burning`); a booster stage (the SLS solids) drops as two vessels, `<vessel>-booster1` and `-booster2` |
+| `space` | Drop the bottom stage (only if there's more than one), instantly, on the pad too; the STAGES box names it (`▸ S-IC (1/3) [space]`) and a flash confirms what dropped. On a bare capsule with a parachute this arms the chute instead; it opens on its own 1.8 km above the ground (at once if armed lower). On an open chute `space` cuts it, for good, and the vessel lands on its engine. A Dragon drops its trunk first, then the next press arms the chute. Refused while lit solid boosters burn (`boosters still burning`); a booster stage (the SLS solids) drops as two vessels, `<vessel>-booster1` and `-booster2`. Never parts docked vessels (`U` does): there it does nothing, says nothing, and the box shows no `[space]`; a docked vessel's own stages still drop |
 | `Y` | Deploy the top carried payload as its own vessel (satellite, probe, station) while you keep flying the carrier. Asks first (there is no undo). Press again for the next one |
 | `D` | Apollo transposition: flip the Service Module to the front to do the flying, leaving the Lunar Module as a nose payload (then `U` to release it). Asks first (there is no undo) |
-| `U` | Undock the newest seam of a docked vessel: the last vessel docked is released as one vessel and the rest stays joined (press again for the next seam). It comes back where its hull was drawn, port to port 0.6 m apart, and parts along the seam at 0.05 m/s relative, shared by mass. You keep your vessel, its ID, target and hold. A payload batch asks first and releases every piece. On a cross-player stack it releases your partner's vessel through the dock ledger, connected or not (an absent partner's vessel is parked as a **Parcel** and delivered, safed, when they next connect) |
+| `U` | Undock a docked vessel: a list opens (also with only two joined) of every docked vessel but the parent, each with the port it hangs on, the newest selected; `enter` releases that vessel with whatever is docked on it and the rest stays joined. A docked vessel still sitting on its S-IVB (a CSM docked to an LM on its S-IVB) has a second row, `S-IVB only`, that releases the S-IVB by itself. On a stack shared with a friend the same list opens: the friend's vessel row releases it through the ledger as `U` always did, and a row of your own vessels says the friend releases a shared stack from their seat. The vessel you fly can leave too (the side holding it keeps your vessel, its ID, target and hold). It comes back where its hull was drawn, port to port 0.6 m apart, and parts along the seam at 0.05 m/s relative, shared by mass. You keep your vessel, its ID, target and hold. A payload batch asks first and releases every piece. On a cross-player stack it releases your partner's vessel through the dock ledger, connected or not (an absent partner's vessel is parked as a **Parcel** and delivered, safed, when they next connect) |
 | `U` (batch) | On a carrier with two or more payloads, `U` asks `Release all 24 Starlink?` and releases the whole batch at once. The pieces fan out sideways like a spread deck of cards, a few cm/s apart (the card prints the step between neighbours and the top speed), the carrier recoils the other way, and you keep flying the carrier. They are named `Starlink-1`, `Starlink-2` and so on and join the end of the vessel list. Refused with `release: stack along the velocity; hold radial (q) first` when the stack points within 10° of the velocity line, forward or backward. For one orbit the batch's own pieces do not hold the 10x warp limit on each other |
 | `batch` | U releases a stack of payloads at once; it is one row in the target menu. About 30 vessels per player keeps the map quick |
-| `L` | Orbit altitude. Type an altitude in km (it starts at the last one you typed) and `Enter`; the card prints the Δv, the propellant and the time at full thrust, and asks. An electric vessel (a Starlink, or the Gateway pair on PPE's xenon; a docked stack that is all yours counts) then raises or lowers its own orbit by a spiral, by itself, at any warp; ENGINE shows `▸ raise → 550 km  now 412 km  T-4d06h` and `● RAISE`, and it finishes with `raise complete, 550 km`. `L` again while it climbs asks `Stop the raise?` and leaves it coasting where it is; `U` or dropping a stage (`space`) stops it too. On a released batch (the carrier or any member) `L` asks `Spread 24 Starlink at 550 km?` instead and solves every satellite's own start, so they sit evenly round the orbit when the last arrives: the card says when the first and last start and what each climb costs, and a member's card also offers `raise this one`, which takes it out of the schedule. A `SPREAD` notice counts `arrived`, `climbing` and `waiting` and names the next start. `L` on the carrier while the spread runs asks `Stop the spread?`: the waiting satellites are dropped, the climbing ones finish. Also refused for a spread: `spread: not in one plane` (a member more than 0.5° off the others' plane), `spread: Starlink-3 already at 550 km` (within 1 km), `spread: too slow from this orbit (87 d)` (over 60 days), `spread: not on one orbit` Refused: `raise: thrust too high for a spiral` (a chemical engine), `raise: no engine`, `raise: orbit not round`, `raise: below the atmosphere`, `raise: not free` (landed, mid-burn, or docked in a stack with another player's vessel) |
+| `L` | Orbit altitude, or on a vessel with an ordinary engine the [comsat spacing list](#comsat-spacing-l). For an electric vessel: type an altitude in km (it starts at the last one you typed) and `Enter`; the card prints the Δv, the propellant and the time at full thrust, and asks. An electric vessel (a Starlink, or the Gateway pair on PPE's xenon; a docked stack that is all yours counts) then raises or lowers its own orbit by a spiral, by itself, at any warp; ENGINE shows `▸ raise → 550 km  now 412 km  T-4d06h` and `● RAISE`, and it finishes with `raise complete, 550 km`. `L` again while it climbs asks `Stop the raise?` and leaves it coasting where it is; `U` or dropping a stage (`space`) stops it too. On a released batch (the carrier or any member) `L` asks `Spread 24 Starlink at 550 km?` instead and solves every satellite's own start, so they sit evenly round the orbit when the last arrives: the card says when the first and last start and what each climb costs, and a member's card also offers `raise this one`, which takes it out of the schedule. A `SPREAD` notice counts `arrived`, `climbing` and `waiting` and names the next start. `L` on the carrier while the spread runs asks `Stop the spread?`: the waiting satellites are dropped, the climbing ones finish. Also refused for a spread: `spread: not in one plane` (a member more than 0.5° off the others' plane), `spread: Starlink-3 already at 550 km` (within 1 km), `spread: too slow from this orbit (87 d)` (over 60 days), `spread: not on one orbit` Refused: `raise: no engine`, `raise: orbit not round`, `raise: below the atmosphere`, `raise: not free` (landed, mid-burn, or docked in a stack with another player's vessel) |
 | `u` | Hand over cargo. While docked to a stack that has a **Cargo Hold**, every cargo load your vessel carries moves into the hold, at once, one way (nothing comes back). The flash states the mass (`3.307 t cargo handed over`), or the state that stopped it: `not docked`, `no hold aboard`, `no cargo aboard`. Lowercase `u`; `U` is undock. Only the vessel's owner hands over its cargo: docked to a friend's vessel, your `u` is asked of their seat and the answer shows on your session chips |
 | `alt+u` | Re-arm docking (Option+u on a Mac with Option as Meta, see MANUAL FLIGHT). After an undock a pair is held apart until their ports are more than 5 m apart or ten minutes pass (the PROXIMITY port row says `latched` while it holds), even if you fly back into the docking gate. `alt+u` clears that hold now: with a vessel targeted, just that pair; otherwise every hold on your active vessel. A pair already holding the gate starts the magnet on the next tick |
 | `J` | Transfer control of a cross-player docked stack to the guest docked to it. Multiplayer only; see [multiplayer.md](multiplayer.md#docking-across-players) |
@@ -311,13 +318,21 @@ slowly and straight, and the last half metre closes by itself.
 
 - **Who has a port.** One docking port sits on the nose, the end away from the
   engine, of crewed modules and capsules, ascent stages, tugs, keepers,
-  relays, stations and the Probe Sat. Launch vehicles, bare upper stages
+  relays, stations and the Probe Sat. The Gateway's HALO has four, named axial 1
+  (the nose, where PPE docks), axial 2 (forward), radial 1 and radial 2 (its
+  sides, in the orbit plane). Launch vehicles, bare upper stages
   (the S-IVB, the ICPS), comsats, relay nodes and science probes have none
-  and cannot dock. A lone vessel's port is its top stage's. A docked
-  stack has no free port: the seam uses both noses and the far end is the
-  partner's engine, so nothing docks there, and each piece gets its port back
-  when the other leaves (a carrier with payload aboard likewise). Any port mates with any port. Targeting a port-less
-  vessel in the Proximity view reads `no port`.
+  and cannot dock. A lone vessel's ports are its parts'. A docked stack
+  keeps every port that is still free: a Gateway with PPE on and a tug on
+  radial 1 still has axial 2 and radial 2, and with PPE gone HALO takes four
+  visitors. Where two vessels meet they fill the ports you aimed at on `t`
+  (the one nearest your nose when you aimed at the vessel); each piece
+  gets its ports back when the other leaves (a carrier with payload aboard likewise).
+  Any port mates with any port. Targeting a port-less
+  vessel in the Proximity view reads `no port`. The title row counts the
+  vessels docked in flight: `Gateway-1 +3 docked` (a vessel as spawned, such as a
+  Gateway or a Falcon 9 with its Starlinks, shows no count). The docked vessels' names
+  are in the `U` list and the `t` rows, not on the map.
 - **The gate.** A dock needs all three at once: the two ports within 0.5 m,
   relative speed under 0.1 m/s (port to port: a long stack turning with the
   orbit swings its port, and that counts; a pair holding still in the picture reads
@@ -380,8 +395,8 @@ slowly and straight, and the last half metre closes by itself.
   across the port face and `←` / `→` 1° left / right (`alt` makes it 0.25°),
   on top of the hold and while the letters keep sliding you; the standoff
   cross moves with them and `|` clears them. Only one trim pair is live at a
-  time: reaching `[PORT]` in flight clears the surface trims (on the pad they
-  stay, so the launch heading `G` set survives a `;` cycle), leaving it (or
+  time: reaching `[PORT]` sets the surface trims aside (they come back when you
+  leave PORT; on the pad they stay live), leaving it (or
   changing target) clears the port-face trims, and the port-face trims are
   not saved.
   The speed readout is then relative to the target and tagged `(port)`.
@@ -396,7 +411,7 @@ slowly and straight, and the last half metre closes by itself.
   wide station. Landed vessels and two debris stages never bump. Within 50 m of
   another vessel's hull (hull to hull, not stack bottom to stack bottom) warp is held to 10×, the cap a burn imposes, so hulls cannot
   skip through each other between ticks.
-- **Undocking.** `U` opens the newest seam: the last vessel docked is released
+- **Undocking.** `U` lists the docked vessels: the one you pick is released
   where its hull was drawn, port to port 0.6 m apart, opening
   at 0.05 m/s. The pair cannot re-dock until it clears 5 m or ten minutes pass;
   `alt+u` clears that hold now.
@@ -410,8 +425,10 @@ slowly and straight, and the last half metre closes by itself.
   where the mass sits, not how much there is. Across players the Dragon's owner
   presses `u`, whoever approached.
 - **Across players.** Docking to a friend's vessel is the same skill: the
-  approacher flies it, their hull and port are drawn from what they last
-  reported, and `;` reaches `[PORT]` against their vessel too. A friend whose
+  approacher flies it, their hull and ports are drawn from what they last
+  reported (a friend's station is drawn with its side visitors as plain
+  blocks, and its `t` and PARTNERS rows list its ports with the vessels docked
+  on them; an older client draws every port on the nose), and `;` reaches `[PORT]` against their vessel too. A friend whose
   report carries no hull reads `port: unknown` and cannot be captured. See
   [multiplayer.md](multiplayer.md#docking-to-a-friend).
 
@@ -491,8 +508,8 @@ overlay carries, so you can look one up without leaving the game.
 | `rcs` | Monoprop's own delta-v, from the RCS thrusters rather than the main engine |
 | `cargo / hold` | cargo is what the vessel carries to deliver; hold is what its Cargo Hold has received (`u` hands cargo over while docked). A dash means none; 0 kg is an empty hold that can receive |
 | `raise / lower` | ENGINE's node row while an orbit order runs: the target altitude, the altitude now and `T-` to arrival; `starts in` while it waits. The title carries `● RAISE` on that vessel |
-| `COVERAGE` | The notice for the site or landed vessel you aimed at, or for the lunar coverage rung: `covered`, the hours of the lap its ground is linked, then the next gap (`gap in` / `gap now` with the time left / `no gap this lap`) and how many relays at that body it counts. The body is tinted green where the ground is linked this instant (`F3` `c` switches it off). Gone when the target clears or the rung passes |
-| `ground / miss / lpd` | TARGET against a site, a landed vessel or a landed ghost on your primary, while you fly. `ground:` the distance over the surface; `bearing:` true bearing to it from your sub-point (a dash when you are over it). Once your path meets the ground, or a deorbit burn is planted (`N`): `miss:` where you would stop along your track for a vessel that can brake (`+` is long, past the site; `−` is short of it), or where the impact lands for one that cannot; `cross:` how far to the side (`L` or `R`), tagged `(plan)` until the burn is flown; `lpd:` the look-down angle to it from your forward line, the perpendicular to the nose. `range:` stays the straight-line distance |
+| `COVERAGE` | The notice for the site or landed vessel you aimed at, or for the lunar coverage rung: `covered`, the hours of the lap its ground is linked, then the next gap (`gap in` / `gap now` with the time left / `no gap this lap`) and how many relays at that body it counts. The body is tinted green where the ground is linked this instant (`F7` or `F3` `c` switches it off). Gone when the target clears or the rung passes |
+| `ground / miss / lpd` | TARGET against a site, a landed vessel or a landed ghost on your primary, while you fly. `ground:` the distance over the surface; `bearing:` true bearing to it from your sub-point (a dash when you are over it). Before that, `TCA:` replaces `lead:` with the time to your next pass over it (this lap's nearest point, the site turning with its body), and `cross:` reads how far to the side of your track the pass is, tagged `(pass)`, with `miss:` a dash. Once your path meets the ground, or a deorbit burn is planted (`N`): `miss:` where you would stop along your track for a vessel that can brake (`+` is long, past the site; `−` is short of it), or where the impact lands for one that cannot; `cross:` how far to the side (`L` or `R`), tagged `(plan)` until the burn is flown; `lpd:` the look-down angle to it from your forward line, the perpendicular to the nose. `range:` stays the straight-line distance |
 | `boosters / core` | ENGINE's badge and throttle label, PROPELLANT's fuel row: boosters are the stage lit together with the stage above it, core is that stage above. The badge carries the group's burn clock (`T-` to its burnout, `DRY` once empty, `DRY T-` to an empty tank while no landing works, with its throttle if liquid); the throttle label reads `core:` or `boosters:` for the throttle `c` selected |
 | `MECO` / `BECO` | ENGINE's badge where `DRY` reads on a stage with a recovery place: its engines cut off by themselves with the landing reserve left, `MECO` for the core, `BECO` for side boosters; `T-` counts to the cutoff (`DRY T-` instead while no landing works) and `space` still drops it. Recovery none burns to dry |
 | `eng:` | ENGINE's TWR row, during the landing burn: engines lit of the stage's nine, `3/9` (`1/9` on a one-engine landing) |
@@ -507,7 +524,7 @@ overlay carries, so you can look one up without leaving the game.
 | `twr` | LANDING chip: thrust over weight at the current throttle, (max) at full; 1.00 = hover |
 | `OVERHEAD` | landing view, top-right: looking down, track right, left of track up; `➤` you with a dotted ground-velocity stub and a solid thrust pointer, `⊙` the stop and its dashed ground trace, `⚑` the flag; the bottom bar is along-track scale, the left bar is cross scale (cross is stretched) |
 | `rsv` | ENGINE's `brake at` row, the cue for a descent: the brake is planned at 90% throttle, so `rsv 10%` is the reserve left for you to add. `stop:` and the `N` plan read the same brake |
-| `heading:` / `hdg` | GUIDANCE `heading:` is the bearing you have commanded; the navball's `pitch` and `hdg` are measured, where the nose points now (they agree on the pad, and differ while the nose slews). In ORBIT the ball's rungs count degrees out of the orbit plane, not above the horizon. `trim:` is how far ←/→ lean the nose down or up off the hold, so `15° down` on a level prograde nose reads `pitch -15°`; → leans toward your heading, which lowers a prograde nose and raises a retrograde one |
+| `heading:` / `hdg` | GUIDANCE `heading:` is the bearing you have commanded; the navball's `pitch` and `hdg` are measured, where the nose points now (they agree on the pad, and differ while the nose slews). The ball is the local horizon in every mode (blue sky, brown ground); the mode only picks which velocity the markers measure. The strip under the navball shows the same `hdg`, 2 cells per 10°. The marker of the hold you have locked blinks with the rung it sits on. `trim:` is how far ←/→ lean the nose down or up off the hold, so `15° down` on a level prograde nose reads `pitch -15°`; → leans toward your heading, which lowers a prograde nose and raises a retrograde one |
 | `● ORBIT READY [C]` | Apoapsis has cleared this world's orbit floor: press `C` to plant the circularising burn |
 
 ## Map markers
@@ -516,7 +533,7 @@ Each marker on the map is one glyph; the colour says what kind it is. This is th
 
 | Marker | Meaning |
 |---|---|
-| `➤` | your vessel, in yellow (or your theme's craftmarker colour); other vessels and ghosts dim grey |
+| `➤` | your vessel in a cross, blinking your orbit's yellow and pink; other vessels and ghosts dim grey |
 | `green` | the vessel you have targeted, and its orbit (`t` picks a target) |
 | `Δ` | a planned burn, in the colour of the dashed orbit after it (blue, mint, amber, pink); click to edit |
 | `▲` | apoapsis: the highest point of the orbit |
@@ -527,13 +544,14 @@ Each marker on the map is one glyph; the colour says what kind it is. This is th
 | `✕` | closest approach: one mark on your path, one on the target's, where you pass nearest |
 | `▷` | entry: your path crosses into a body's sphere of influence |
 | `◁` | exit: your path crosses back out of it |
-| `⊗` | impact: where your trajectory meets the ground (surface view) |
+| `⊗` | impact: where a path meets the ground, on the map and in the surface view; the path stops there |
 | `⊙` | the landing view: where the powered stop ends, on the ground |
 | `⌖` | the landing view: where the computer is flying to; when it differs from the flag the `⚑` shows only inside 10 km |
 | `⚑` | a flag: where a vessel touched down, in that vessel's colour; a partner's is dim (`F3` hides them) |
 | `▬` | a drone ship, coloured like a flag (`F3` hides them) |
+| `⚐` | a point: shipped, or yours from `p` in the target menu (`F3` hides them) |
 | `☠` | a wreck: where a vessel crashed, dim (`F3` hides them) |
-| `dim / red` | a dimmed marker is on the path without your burn; a red one is below the surface |
+| `dim / red` | a dimmed marker is on the path without your burn; a red ⊗ (surface view) is a fall the stop burn cannot arrest |
 
 ## Screens
 
@@ -545,6 +563,8 @@ inclination, and direction. `F1` here opens the SPAWN FORM help page and `F1` / 
 | Key | Action |
 |---|---|
 | `Tab` / `Shift+Tab` | Next / previous field |
+| `↑` / `↓` | On VESSEL TYPE: the vessel above / below; on the other fields: previous / next field |
+| `/` | On VESSEL TYPE: type to find a vessel by name; `↑` / `↓` walk the matches, `Enter` keeps the pick, `Esc` clears |
 | `←` / `→` | Change the field; on ALTITUDE and INCLINATION step to the next stop |
 | `←` / `→` at the Moon | One step past the ceiling is the frozen ellipse (1,748 x 17,409 km, 57°, 30 h); spawns slot a fifth of a lap apart |
 | `Enter` | Spawn the vessel; on ALTITUDE or INCLINATION the first `Enter` opens a box to type the number |
@@ -674,6 +694,49 @@ While the picker is open it holds the plain arrows, so the flight trims and the 
 "Your orbit" computes a plan for your *target*, not you, since this
 session has no way to plant a node on someone else's vessel, planting there
 is a later slice; the row still shows what that burn would cost.
+
+### Comsat spacing (`L`)
+
+On a vessel with an ordinary engine, `L` opens a list on the map that moves it
+one slot round its own orbit, so a comsat carrier can release the next one there
+with `Y`. The orbit you are in is the ring; there is no altitude to type.
+
+```
+COMSAT SPACING  period 1h35m30s
+  ← 3 satellites, 120.0° apart →
+  laps  phasing period        Δv     time
+     1  2h07m20s         1271 m/s  2h07m
+     2  1h51m25s          724 m/s  3h42m
+>    3  1h46m06s          506 m/s  5h18m
+     5  1h41m52s          316 m/s  8h29m
+    10  1h38m41s          163 m/s  16h26m
+  1013 m/s in all
+```
+
+A row is one slot: the period the first burn goes to, the Δv of both burns, and
+the time from the first to the second. The last line is that row for the whole
+ring. The satellite count opens on the comsats aboard plus the ones this carrier
+already released on this orbit.
+
+`Enter` plants two burns, the first about 10 minutes out. Each ends when the
+orbital period reaches its target, and ENGINE shows the two while it burns
+(`▸ Prograde, period 1h38m12s → 1h46m06s`). The second brings you back to the
+period of the ring, so every comsat you release comes out on the same one.
+Pressing `L` again before the first burn replaces the plan.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | Laps to the next slot: more laps cost less Δv and take longer |
+| `←` / `→` | Satellites in the ring |
+| `Enter` | Plant both burns |
+| `Esc` | Close without planting |
+
+A row you cannot fly is dimmed: `(unaffordable)`, or `(leaves Moon's reach)` when
+the phasing orbit climbs out of the body's influence. The list does not open
+with `spacing: orbit not round: circularize [C] first` (eccentricity above 0.01),
+`spacing: no engine`, `spacing: not in orbit`, `spacing: burn in progress`,
+`spacing: docked with another player's vessel`, or
+`spacing: second burn still to come` (between the two burns).
 
 ### Vehicle Assembly Building (`Esc → Build (VAB)`)
 

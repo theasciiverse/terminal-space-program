@@ -101,7 +101,7 @@ func (v *OrbitView) engineTitleWithQueue(title string, w *sim.World, c *spacecra
 // decision 6).
 func (v *OrbitView) engineThrottleLabelAt(w *sim.World, c *spacecraft.Spacecraft, throttle float64) string {
 	base := fmt.Sprintf("%.0f%%", throttle*100)
-	if c.CoreAuto() && c.EffectiveThrottleTarget() != spacecraft.ThrottleBoosters {
+	if c.AsFlown().CoreAuto() && c.EffectiveThrottleTarget() != spacecraft.ThrottleBoosters {
 		base += " (auto)" // the Falcon Heavy hold: the core flies 60 % until BECO
 	}
 	if sim.StackDryArmed(c) {
@@ -128,6 +128,7 @@ func (v *OrbitView) engineThrottleLabelAt(w *sim.World, c *spacecraft.Spacecraft
 // with one throttle), core:, boosters:. The one deliberate exception to
 // ADR 0051's fixed labels; the label is the selector's state.
 func engineThrottleTarget(c *spacecraft.Spacecraft) (label string, throttle float64) {
+	c = c.AsFlown()
 	if c.CoreAuto() && c.EffectiveThrottleTarget() == spacecraft.ThrottleAll {
 		return "core:", c.EffectiveThrottle()
 	}
@@ -164,11 +165,12 @@ func (v *OrbitView) engineBoosterBadge(w *sim.World, c *spacecraft.Spacecraft) s
 	if !sim.StackMidBurn(c) && !(recov && c.Stages[0].HeldKg > 0) {
 		return ""
 	}
-	idx, label, th, liquid := set[0], "boosters", c.BoosterThrottleEff(), c.Stages[set[0]].FuelType != spacecraft.FuelTypeSolid
+	flown := c.AsFlown()
+	idx, label, th, liquid := set[0], "boosters", flown.BoosterThrottleEff(), c.Stages[set[0]].FuelType != spacecraft.FuelTypeSolid
 	if len(set) < 2 {
-		label, th = "core", c.EffectiveThrottle()
+		label, th = "core", flown.EffectiveThrottle()
 	} else if c.EffectiveThrottleTarget() == spacecraft.ThrottleBoosters {
-		idx, label, th, liquid = set[len(set)-1], "core", c.EffectiveThrottle(), true
+		idx, label, th, liquid = set[len(set)-1], "core", flown.EffectiveThrottle(), true
 	}
 	if !liquid {
 		th = 1 // a solid is pinned at 100% and shows no percentage
@@ -227,7 +229,8 @@ func engineTWRValue(c *spacecraft.Spacecraft) string {
 		return "—"
 	}
 	g := c.Primary.GravitationalParameter() / (c.Primary.RadiusMeters() * c.Primary.RadiusMeters())
-	cur := thrust * c.LitThrottle(c.EffectiveThrottle()) / (c.TotalMass() * g)
+	flown := c.AsFlown()
+	cur := thrust * flown.LitThrottle(flown.EffectiveThrottle()) / (c.TotalMass() * g)
 	max := thrust / (c.TotalMass() * g)
 	curLabel := fmt.Sprintf("%.2f", cur)
 	maxLabel := fmt.Sprintf("%.2f", max)
@@ -335,6 +338,10 @@ func (v *OrbitView) engineBurnLine(w *sim.World, c *spacecraft.Spacecraft) (stri
 	if c.BurnStalled() {
 		return v.theme.Warning.Render(fmt.Sprintf("%s %s, Δv %s  ⚠ STALLED",
 			hudNodeMarker, nodeModeLabel(ab.Mode), readout.DeltaV(ab.DVRemaining))), true
+	}
+	if ab.EndPeriodSec > 0 { // #1169: this burn ends on the period, so that is what to watch
+		return v.theme.Warning.Render(fmt.Sprintf("%s %s, period %s → %s",
+			hudNodeMarker, nodeModeLabel(ab.Mode), readout.Period(sim.OrbitPeriod(c)), secondsPeriod(ab.EndPeriodSec))), true
 	}
 	remaining := ab.EndTime.Sub(w.Clock.SimTime).Seconds()
 	if remaining < 0 {

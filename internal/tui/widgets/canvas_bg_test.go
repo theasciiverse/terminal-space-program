@@ -3,6 +3,10 @@ package widgets
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"math"
+	"math/bits"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -249,6 +253,69 @@ func TestBackdropHorizonCurvesAndColumnsOffTheDomeAreAllSky(t *testing.T) {
 	}
 }
 
+// Ground is the body's disk and nothing else. Zoomed out until the whole body
+// is on screen its underside is round too (it used to fill down to a flat
+// bottom as wide as the body), and near the surface no cell on the horizon is
+// left black between ground and sky.
+func TestBackdropGroundIsTheDiskAndSkyTheRest(t *testing.T) {
+	for _, tc := range []struct{ r, above, cy float64 }{
+		{12, 4, 56},        // whole body on screen
+		{999.6, 2.4, 1042}, // horizon 0.4 px below a cell's centre
+	} {
+		for _, ramp := range [][]lipgloss.Color{testRamp, nil} {
+			c := backdropCanvas(tc.r, tc.above)
+			c.FillHorizonBackdrop(orbital.Vec3{}, tc.r, "#203018", ramp)
+			for y := 0; y < 20; y++ {
+				for x := 0; x < 40; x++ {
+					d := math.Hypot(float64(2*x)+0.5-40, float64(4*y+2)-tc.cy)
+					got := c.CellBackground(x, y)
+					if showsSky := y < horizonSkyRows(x, 40, int(tc.cy), tc.r*tc.r); (got == "#203018") != (d <= tc.r && !showsSky) {
+						t.Errorf("r %v: cell (%d,%d) at %.2f from the centre = %q", tc.r, x, y, d, got)
+					}
+					if got != "#203018" && (got == "") != (ramp == nil) {
+						t.Errorf("r %v: cell (%d,%d) off the body = %q with a %d colour sky", tc.r, x, y, got, len(ramp))
+					}
+				}
+			}
+		}
+	}
+}
+
+// Wherever the horizon falls in a cell, what shows above its light strip is sky
+// and what shows under it is ground: a cell the horizon crossed high up had the
+// dark ground behind its top dots, a black line that came and went on a climb.
+func TestHorizonHasNoDarkLineAboveTheStrip(t *testing.T) {
+	for _, r := range []float64{1e6, 300} { // flat, curved
+		for above := 0.0; above <= 8; above += 0.25 {
+			c := backdropCanvas(r, above)
+			c.FillHorizonBackdrop(orbital.Vec3{}, r, "#203018", testRamp)
+			c.FillHorizonBands(orbital.Vec3{}, r, []HorizonBand{{Color: "#90B080", Rows: 2}}, nil)
+			for px := range 80 {
+				first := 0
+				for first < 80 && !c.SubPixelSet(px, first) {
+					first++
+				}
+				if want := 40 + above + r - math.Sqrt(r*r-float64((px-40)*(px-40))); math.Abs(float64(first)-want) > 1 {
+					t.Fatalf("r %v, %v up, column %d: the strip starts on row %d, want %.2f", r, above, px, first, want)
+				}
+				strip := 0
+				for py := range 80 {
+					ground := c.CellBackground(px/2, py/4) == "#203018"
+					switch set := c.SubPixelSet(px, py); {
+					case set:
+						strip++
+					case ground != (py > first):
+						t.Fatalf("r %v, %v up, column %d: row %d is ground %v, the horizon is on row %d", r, above, px, py, ground, first)
+					}
+				}
+				if strip < 2 || strip > 5 {
+					t.Fatalf("r %v, %v up, column %d: the strip is %d dots, want 2 to 5", r, above, px, strip)
+				}
+			}
+		}
+	}
+}
+
 func TestBackdropWithoutARampLeavesTheSkyBlack(t *testing.T) {
 	c := backdropCanvas(1000, 8)
 	c.FillHorizonBackdrop(orbital.Vec3{}, 1000, "#203018", nil)
@@ -282,5 +349,210 @@ func TestStyledRunBGMatchesLipgloss(t *testing.T) {
 				t.Errorf("styledRunBG(%v,%q) pass %d = %q, lipgloss %q", tc.fg, tc.bg, pass, got, want)
 			}
 		}
+	}
+}
+
+// #1077: the Landing View's air is tinted by real height above the ground, not
+// by canvas height. On a flat-ish ground (horizon at px row 48) a cell is tinted
+// when any pixel of it is above the ground and its lowest pixel is under the
+// air's top; nothing wholly below the ground, nothing at or above the top.
+func airTone(u float64, stretched bool) lipgloss.Color {
+	if stretched {
+		return "#STRETCH"
+	}
+	return lipgloss.Color(fmt.Sprintf("u%.2f", u))
+}
+
+func tintedRows(c *Canvas, col int) (rows []int) {
+	for y := 0; y < 20; y++ {
+		if c.CellBackground(col, y) != "" {
+			rows = append(rows, y)
+		}
+	}
+	return
+}
+
+// Cell row 11 holds pixel rows 44..47 (the ground line is at row 48, so it is
+// wholly above it: heights 1..4), row 12 holds 48..51: the cell with the ground
+// line in it, tinted because its top pixel touches the line (a cell with any part
+// above the ground is tinted, so there is no hole around the site).
+func TestAirByHeightTintsOnlyBetweenGroundAndTop(t *testing.T) {
+	cases := []struct {
+		air  float64
+		want []int
+	}{
+		{12.0001, []int{9, 10, 11, 12}}, // row 12 holds the ground line itself
+		{9.0001, []int{9, 10, 11, 12}},  // row 9's lowest pixel is 9 px up: just inside
+		{8.9999, []int{10, 11, 12}},     // and just outside (the equal case: a cell whose lowest pixel is at the top is not tinted)
+		{5.0001, []int{10, 11, 12}},
+		{4.9999, []int{11, 12}},
+	}
+	for _, tc := range cases {
+		c := backdropCanvas(1e6, 8)
+		c.FillAirByHeight(orbital.Vec3{}, 1e6, tc.air, airTone)
+		got := tintedRows(c, 20)
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("air %g px: rows %v tinted, want %v", tc.air, got, tc.want)
+		}
+	}
+}
+
+// Air under one cell tall is not tinted (the caller draws it as a coloured
+// line); air taller than the canvas is stretched so it still fades to the top;
+// the bottom row is never tinted; a cell the tone function refuses is left
+// alone.
+func TestAirByHeightThinTallBottomRowAndRefusedTone(t *testing.T) {
+	c := backdropCanvas(1e6, 8)
+	c.FillAirByHeight(orbital.Vec3{}, 1e6, 3.9999, airTone)
+	if got := tintedRows(c, 20); len(got) != 0 {
+		t.Errorf("thin air tinted rows %v, want none", got)
+	}
+	c = backdropCanvas(1e6, 8)
+	c.FillAirByHeight(orbital.Vec3{}, 1e6, 4, airTone)
+	if got := tintedRows(c, 20); len(got) == 0 {
+		t.Error("air of exactly one cell tinted nothing")
+	}
+	c = backdropCanvas(1e6, 8)
+	c.FillAirByHeight(orbital.Vec3{}, 1e6, 1e5, airTone)
+	if got := tintedRows(c, 20); len(got) != 13 || got[0] != 0 || got[12] != 12 {
+		t.Errorf("tall air: rows %v, want 0..12", got)
+	}
+	if got := c.CellBackground(20, 0); got != "#STRETCH" {
+		t.Errorf("tall air top tone %q, want the stretched tone", got)
+	}
+	// Ground at the bottom of the canvas: the sky reaches row 19, which stays clear.
+	c = backdropCanvas(1e6, 60) // the ground is below the canvas
+	c.FillAirByHeight(orbital.Vec3{}, 1e6, 1e5, airTone)
+	if c.CellBackground(20, 19) != "" || c.CellBackground(20, 18) == "" {
+		t.Errorf("bottom row %q, row above %q: want the last row clear and the one above tinted", c.CellBackground(20, 19), c.CellBackground(20, 18))
+	}
+	c = backdropCanvas(1e6, 8)
+	c.FillAirByHeight(orbital.Vec3{}, 1e6, 1e5, func(float64, bool) lipgloss.Color { return "" })
+	if got := tintedRows(c, 20); len(got) != 0 {
+		t.Errorf("refused tone tinted rows %v", got)
+	}
+}
+
+// Zoomed out, the ground is a dome: no cell whose lowest pixel is a cell or more
+// above the air's top is tinted, and none lying wholly inside the sphere.
+func TestAirByHeightOnADomeStaysWithinOneCellOfTheAir(t *testing.T) {
+	const r, air = 30.0, 6.0
+	c := backdropCanvas(r, 5)
+	c.FillAirByHeight(orbital.Vec3{}, r, air, airTone)
+	n := 0
+	for row := 0; row < 20; row++ {
+		for col := 0; col < 40; col++ {
+			if c.CellBackground(col, row) == "" {
+				continue
+			}
+			n++
+			dx, dy := float64(2*col)+0.5-40, float64(row*4+2)-(40+5+r)
+			if h := math.Hypot(dx, dy) - r; h < -2 || h > air+2 {
+				t.Fatalf("cell (%d,%d) tinted at height %.2f px, want within a cell of 0..%g", col, row, h, air)
+			}
+		}
+	}
+	if n == 0 {
+		t.Fatal("no air tinted on the dome")
+	}
+}
+
+// A Joint pixel wins its cell's colour, and the cell shows only the joint's
+// dots: the line stays one dot thick instead of painting the whole 2x4 cell
+// green with the hull dots beside it. Redundant with: none.
+func TestJointCellShowsOnlyTheLineDots(t *testing.T) {
+	trueColour(t)
+	c := NewCanvas(20, 6)
+	c.SetScale(1)
+	c.Clear()
+	hull := CellTag{Color: "#FF0000", IsVessel: true}
+	for y := -8; y <= 8; y++ {
+		if y != 0 {
+			c.PlotDenseLineTagged(orbital.Vec3{X: -8, Y: float64(y)}, orbital.Vec3{X: 8, Y: float64(y)}, hull)
+		}
+	}
+	c.PlotDenseLineTagged(orbital.Vec3{X: -8}, orbital.Vec3{X: 8}, CellTag{Color: "#3DDC84", IsVessel: true, Joint: true})
+	var green, red int
+	colour := ""
+	for _, m := range regexp.MustCompile(`\x1b\[([0-9;]*)m([^\x1b]*)`).FindAllStringSubmatch(c.String(), -1) {
+		colour = m[1]
+		if colour == "0" {
+			colour = ""
+		}
+		for _, r := range m[2] {
+			if r < 0x2800 || r > 0x28FF {
+				continue
+			}
+			switch {
+			case strings.Contains(colour, "60;220;131"):
+				green++
+				if n := bits.OnesCount8(uint8(r - 0x2800)); n < 1 || n > 2 {
+					t.Errorf("joint cell %q has %d dots lit, want the line's 1 or 2", r, n)
+				}
+			case strings.Contains(colour, "255;0;0"):
+				red++
+			}
+		}
+	}
+	if green < 4 || red == 0 {
+		t.Errorf("%d joint cells and %d hull cells drawn, want a line of cells and hull around it", green, red)
+	}
+}
+
+// A coverage tint (SetCellTint) over a body in a solid look lifts the body's
+// block colours by the tint, since the block covers the cell's background
+// there. A line over the body keeps its own colour, as it does in dots. A
+// plain background (the surface view's ground) is not a tint and leaves the
+// body alone. In dots a tint is just the cell's background.
+func TestTintLiftsSolidBodyBlocks(t *testing.T) {
+	trueColour(t)
+	lifted := rgb("#7BAE7E") // bodyHex #6B8E4E + bgA #102030
+	scene := func(l Look, tint bool) [][]styledCell {
+		c := planetScene(l)
+		for y := 0; y < 12; y++ {
+			for x := 0; x < 40; x++ {
+				if tint {
+					c.SetCellTint(x, y, bgA)
+				} else {
+					c.SetCellBackground(x, y, bgA)
+				}
+			}
+		}
+		return parseCells(c.String())
+	}
+	for _, l := range solidLooks {
+		var lift, plainBody, lineKept int
+		for _, row := range scene(l, true) {
+			for _, cell := range row {
+				if cell.fg == lifted || cell.bg == lifted {
+					lift++
+				}
+				if cell.fg == rgb(bodyHex) || cell.bg == rgb(bodyHex) {
+					plainBody++
+				}
+				if cell.fg == rgb(lineHex) && cell.bg == lifted {
+					lineKept++
+				}
+			}
+		}
+		if lift < 20 || plainBody != 0 || lineKept == 0 {
+			t.Errorf("look %d tinted: %d lifted body cells (want >= 20), %d untinted body cells (want 0), %d line-over-body cells keeping the line colour (want > 0)", l, lift, plainBody, lineKept)
+		}
+		for _, row := range scene(l, false) {
+			for _, cell := range row {
+				if cell.fg == lifted || cell.bg == lifted {
+					t.Fatalf("look %d: a plain background lifted the body", l)
+				}
+			}
+		}
+	}
+	dots := planetScene(LookDots)
+	plain := planetScene(LookDots)
+	for x := 0; x < 40; x++ {
+		dots.SetCellTint(x, 3, bgA)
+		plain.SetCellBackground(x, 3, bgA)
+	}
+	if dots.String() != plain.String() {
+		t.Error("dots: a tint must draw exactly as a background")
 	}
 }

@@ -336,6 +336,27 @@ func TestRecoveryDropAfterCutoffStillLands(t *testing.T) {
 	_ = c
 }
 
+// #1069: the cutoff is for the climb. A dropped stage the pilot flies by hand
+// (autopilot off, burn on) keeps its tank: nothing is moved into the reserve.
+func TestRecoveryCutoffSkipsADroppedStageFlownByHand(t *testing.T) {
+	w, _ := padClimb(t, "Falcon-9-Dragon", []RecoverPick{{Mode: spacecraft.RecoverLZ}}, 1)
+	n := len(w.Crafts)
+	if _, _, err := w.StageActive(w.ActiveCraftIdx); err != nil {
+		t.Fatal(err)
+	}
+	b := w.Crafts[n]
+	w.DisengageLandingAutopilot(b)
+	b.ManualBurn = &spacecraft.ManualBurn{StartTime: w.Clock.SimTime}
+	if b.Stages[0].RecoverMode == spacecraft.RecoverNone || b.Stages[0].FuelMass <= 0 {
+		t.Fatalf("setup: mode %v fuel %.0f", b.Stages[0].RecoverMode, b.Stages[0].FuelMass)
+	}
+	w.recoveryCutoff(b, w.Clock.BaseStep)
+	w.recoveryCutoff(b, w.Clock.BaseStep)
+	if st := b.Stages[0]; st.HeldKg != 0 || st.FuelMass <= 0 {
+		t.Errorf("dropped stage lost its tank to the cutoff: held %.0f kg, fuel %.0f kg", st.HeldKg, st.FuelMass)
+	}
+}
+
 // RecoveryCutIn counts the climb down to the cutoff once the window is found.
 func TestRecoveryCutInCountsDown(t *testing.T) {
 	w := mustWorld(t)
@@ -468,6 +489,44 @@ func TestRecoveryFullLZSiteIsNotChosenAndNotReserved(t *testing.T) {
 	})
 	if st := c2.Stages[0]; st.HeldKg != 0 || st.FuelMass != 0 {
 		t.Errorf("site filled on the climb: held %.0f fuel %.0f, want burned to dry with no reserve held", st.HeldKg, st.FuelMass)
+	}
+	// #1088: the climb says so once, in N's words, before the drop does
+	if ev := w2.PendingRecoveryEvents; len(ev) != 1 || ev[0].Refusal != "LC-13: no free LZ" {
+		t.Errorf("site filled on the climb: flashes %+v, want one \"LC-13: no free LZ\"", ev)
+	}
+}
+
+// #1088: every launch has its own drone ship. A stage of an older launch standing
+// on the new ship's spot (the ship follows the heading, so a repeat heading puts it
+// there) or a partner's landed ghost does not fill it; this launch's own landed
+// stage does.
+func TestDroneShipCountsOnlyItsOwnLaunch(t *testing.T) {
+	w := mustWorld(t)
+	w.Crafts, w.ActiveCraftIdx = nil, -1
+	c, err := w.SpawnCraft(SpawnSpec{LoadoutID: "Falcon-9-Dragon", ParentBodyID: "earth", Launchpad: true,
+		Latitude: DefaultLaunchpadLatitude, LongitudeOffset: DefaultLaunchpadLongitudeEast,
+		Recover: []RecoverPick{{Mode: spacecraft.RecoverShip, ShipKm: 250}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := c.Stages[0].RecoverSiteID
+	s, ok := w.siteByID(id)
+	if !ok || s.Kind != SitePoint {
+		t.Fatalf("ship site %+v (%v)", s, ok)
+	}
+	standOnLZ(t, w, id, 1) // an older launch's booster, its own ship elsewhere
+	old := w.Crafts[len(w.Crafts)-1]
+	old.Stages[0].RecoverSiteID = id + 100
+	if n := w.freeLZs(s); n != 1 {
+		t.Errorf("older launch's stage on the spot: %d free, want 1", n)
+	}
+	w.Ghosts = []Ghost{{Owner: "ansi", CraftID: 9, PrimaryID: "earth", Landed: true, LatDeg: s.LatDeg, LonDeg: s.LonDeg}}
+	if n := w.freeLZs(s); n != 1 {
+		t.Errorf("partner's landed ghost on the spot: %d free, want 1", n)
+	}
+	old.Stages[0].RecoverSiteID = id // the same stage, this launch's
+	if n := w.freeLZs(s); n != 0 {
+		t.Errorf("this launch's own stage on the ship: %d free, want 0", n)
 	}
 }
 
@@ -1833,5 +1892,26 @@ func TestRecoveryShipAutoForecastCommitsThreeEngines(t *testing.T) {
 	flyDown(w, core)
 	if d := distToLZ(t, w, core, core.Stages[0].RecoverSiteID, 1); !core.Landed || d > SiteLZRadiusM {
 		t.Errorf("core landed=%v %.1f m out, want inside %v m", core.Landed, d, SiteLZRadiusM)
+	}
+}
+
+// A typed point (SiteFix) is a lat/lon, not a landing base: a booster's LZ
+// choice at a pad with a point on it must not fly there. The control is the
+// same site as a flag, which the choice does pick (so the check can see it).
+func TestRecoveryLZNearSkipsTypedPoint(t *testing.T) {
+	w := mustWorld(t)
+	w.Crafts, w.ActiveCraftIdx = nil, -1
+	sys := w.System()
+	site := Site{ID: 90001, Body: "Earth", System: sys.Name, LatDeg: DefaultLaunchpadLatitude, LonDeg: DefaultLaunchpadLongitudeEast, Name: "spot"}
+	for _, c := range []struct {
+		kind   SiteKind
+		picked bool
+	}{{SiteFlag, true}, {SiteFix, false}} {
+		site.Kind = c.kind
+		w.Sites = []Site{site}
+		got, _ := w.RecoveryLZNear("earth", DefaultLaunchpadLatitude, DefaultLaunchpadLongitudeEast, 1)
+		if (got.ID == site.ID) != c.picked {
+			t.Errorf("kind %d: picked=%v, want %v", c.kind, got.ID == site.ID, c.picked)
+		}
 	}
 }

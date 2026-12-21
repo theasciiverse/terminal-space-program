@@ -65,6 +65,11 @@ type diskRasterKey struct {
 	lightLatQ int64
 	lightLonQ int64
 	eclipseQ  int64
+	nightFlr  float64
+	detail    bool
+	cloudQ    int64 // the clouds move: ten game minutes a step
+	noRelief  bool
+	noClouds  bool
 }
 
 // diskRasterEntry holds the last rasterized grid for one body and the
@@ -111,6 +116,8 @@ func (v *OrbitView) texturedDiskRaster(systemIdx int, b bodies.CelestialBody, r 
 		key.lightLatQ = quantize(light.SubSolarLatDeg, diskRasterQuantDeg)
 		key.lightLonQ = quantize(light.SubSolarLonDeg, diskRasterQuantDeg)
 		key.eclipseQ = quantize(light.EclipseFactor, diskRasterQuantEclipse)
+		key.nightFlr, key.detail, key.cloudQ = light.NightFloor, light.Detail, light.Time.Unix()/600
+		key.noRelief, key.noClouds = light.NoRelief, light.NoClouds
 	}
 
 	if v.diskRasterCache == nil {
@@ -150,7 +157,13 @@ func (v *OrbitView) texturedDiskRaster(systemIdx int, b bodies.CelestialBody, r 
 		}
 	}
 
-	grid := make([]lipgloss.Color, side*side)
+	var grid []lipgloss.Color
+	if old, ok := v.diskRasterCache[b.ID]; ok && len(old.grid) == side*side {
+		grid = old.grid // under warp the key changes every frame: reuse, not megabytes of garbage
+		clear(grid)
+	} else {
+		grid = make([]lipgloss.Color, side*side)
+	}
 	v.diskRasterCache[b.ID] = &diskRasterEntry{key: key, r: r, grid: grid}
 	v.diskRasterCacheComputes++
 	return func(dx, dy, rr int) lipgloss.Color {
@@ -207,12 +220,12 @@ func linkedSrcsKey(srcs []sim.LinkedSource) string {
 }
 
 // linkedNowWanted: the card row is on, F2 has not cleared the overlays, and
-// the notice is about this body.
+// this is the tint's body (CoverageSourceBody).
 func (v *OrbitView) linkedNowWanted(w *sim.World, bodyID string) bool {
-	if v.declutter || !v.settings.ChipEnabled(settings.ChipCoverageNow) {
+	if v.declutter || v.settings.CoverageLap || !v.settings.ChipEnabled(settings.ChipCoverageNow) {
 		return false
 	}
-	id, _, _, _, _, _, ok := coverageSource(w)
+	id, ok := CoverageSourceBody(w)
 	return ok && id == bodyID
 }
 
@@ -262,6 +275,81 @@ func (v *OrbitView) drawLinkedNow(w *sim.World, b bodies.CelestialBody, pos orbi
 	}
 	tint := render.Shade(render.ColorTarget, linkedTintFactor)
 	for _, c := range e.cells {
-		v.canvas.SetCellBackground(c[0], c[1], tint)
+		v.canvas.SetCellTint(c[0], c[1], tint)
+	}
+}
+
+// Lap tint (ADR 0078 decision 5): with the `y` row on "over a lap", the
+// notice's body is tinted three levels, always / part / never linked over the
+// lap, from the lap grid. Same cell-background route and cache lessons as the
+// now-tint; the two never draw together (linkedNowWanted steps aside).
+
+// Tint strengths of TARGET green behind the texture: always, part, never.
+var lapTintFactors = [3]float64{lapNeverTint, 0.16, 0.30}
+
+// lapNeverTint is the faintest level, a dark hint so "never" still reads as a level.
+const lapNeverTint = 0.06
+
+type lapTintKey struct {
+	systemIdx, r, cx, cy       int
+	bodyID                     string
+	subLatQ, subLonQ, upAngleQ int64
+	res                        *sim.CoverageLap
+}
+
+type lapTintEntry struct {
+	key   lapTintKey
+	cells [][3]int // col, row, level
+}
+
+// lapTintWanted: the row is on "over a lap", F2 has not cleared the overlays,
+// this is the tint's body, it still has relays and a grid has landed.
+func (v *OrbitView) lapTintWanted(w *sim.World, bodyID string) bool {
+	if v.declutter || !v.settings.CoverageLap || v.LapCov[bodyID] == nil {
+		return false
+	}
+	id, ok := CoverageSourceBody(w)
+	return ok && id == bodyID && w.CoverageLapKey(bodyID) != ""
+}
+
+// drawLapTint tints the cells of the textured disk of b by their lap level.
+func (v *OrbitView) drawLapTint(w *sim.World, b bodies.CelestialBody, pos orbital.Vec3, r int, subLat, subLon, upX, upY float64) {
+	res := v.LapCov[b.ID]
+	cx, cy, _ := v.canvas.Project(pos)
+	key := lapTintKey{
+		systemIdx: w.SystemIdx, r: r, cx: cx, cy: cy, bodyID: b.ID, res: res,
+		subLatQ:  quantize(subLat, diskRasterQuantDeg),
+		subLonQ:  quantize(subLon, diskRasterQuantDeg),
+		upAngleQ: quantize(math.Atan2(upY, upX)*180.0/math.Pi, diskRasterQuantDeg),
+	}
+	if v.lapTint == nil {
+		v.lapTint = map[string]*lapTintEntry{}
+	}
+	e := v.lapTint[b.ID]
+	if e == nil || e.key != key {
+		e = &lapTintEntry{key: key}
+		r2 := float64(r * r)
+		for col := (cx - r) / 2; col <= (cx+r)/2+1; col++ {
+			for row := (cy - r) / 4; row <= (cy+r)/4+1; row++ {
+				dx := float64(2*col) + 0.5 - float64(cx)
+				dy := float64(4*row) + 1.5 - float64(cy)
+				if dx*dx+dy*dy > r2 {
+					continue
+				}
+				x, y, z := render.PixelBodyVec(dx, dy, r, subLat, subLon, upX, upY)
+				lat := math.Asin(math.Max(-1, math.Min(1, z))) * 180 / math.Pi
+				lon := math.Atan2(y, x) * 180 / math.Pi
+				e.cells = append(e.cells, [3]int{col, row, int(res.LapLevelAt(lat, lon))})
+			}
+		}
+		v.lapTint[b.ID] = e
+		v.lapTintComputes++
+	}
+	var tints [3]lipgloss.Color
+	for i, f := range lapTintFactors {
+		tints[i] = render.Shade(render.ColorTarget, f)
+	}
+	for _, c := range e.cells {
+		v.canvas.SetCellTint(c[0], c[1], tints[c[2]])
 	}
 }

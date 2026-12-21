@@ -28,6 +28,7 @@ func moonNodeApp(t *testing.T) (a *App, moonCells [][2]int, glyphCol, glyphRow i
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldOpening(a)
 	a.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	w := a.world
 	var earth, moon int
@@ -83,7 +84,9 @@ func tryMoonNodeFrame(a *App) (moonNodeFrame, bool) {
 			for col := 1; col < a.width-1; col++ {
 				// Chips are opaque and take clicks before the canvas: a Moon
 				// cell under one is not a click on the canvas at all.
-				if a.orbitView.HitAt(col, r).BodyID == "moon" {
+				// A cell the vessel's glyph shares is a vessel click: in the
+				// follow view the Moon can sit on the vessel's line of sight.
+				if h := a.orbitView.HitAt(col, r); h.BodyID == "moon" && !h.IsVessel {
 					moonCells = append(moonCells, [2]int{col, r})
 				}
 			}

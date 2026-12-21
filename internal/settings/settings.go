@@ -13,7 +13,10 @@
 // mutates it through SetChip; nothing here imports the tui.
 package settings
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Chip identifies one toggle-able orbit-screen Chip — the contextual
 // blocks that ADR 0010 moves out of the slim HUD column and onto canvas
@@ -67,6 +70,7 @@ const (
 	ChipMarksFlags    Chip = "marks.flags"
 	ChipMarksWrecks   Chip = "marks.wrecks"
 	ChipMarksShips    Chip = "marks.ships"
+	ChipMarksPoints   Chip = "marks.points" // ADR 0078: the ⚐ points
 	ChipMarksPartners Chip = "marks.partners"
 	ChipCoverageNow   Chip = "coverage.now" // wired by the coverage overlay slice
 )
@@ -103,6 +107,7 @@ var AllChips = []Chip{
 	ChipMarksPartners,
 	ChipCoverageNow,
 	ChipMarksShips, // appended: the list is append-only
+	ChipMarksPoints,
 }
 
 // chipLabels maps each Chip to the human-readable name the Settings
@@ -125,6 +130,7 @@ var chipLabels = map[Chip]string{
 	ChipMarksFlags:      "Flags",
 	ChipMarksWrecks:     "Wrecks",
 	ChipMarksShips:      "Ships",
+	ChipMarksPoints:     "Points",
 	ChipMarksPartners:   "Partners' marks",
 	ChipCoverageNow:     "Coverage now",
 }
@@ -199,12 +205,84 @@ type Settings struct {
 	// absent or unknown value to the Tidy default.
 	EmptyReadings string `json:"emptyReadings,omitempty"`
 
+	// CoverageLap is the `y` card's coverage row on its "over a lap" step
+	// (ADR 0078 decision 5). The row cycles now, over a lap, off; "now" is the
+	// default and rides ChipCoverageNow, so this is set only while on the lap
+	// step (ChipCoverageNow is false then, so the two tints never draw at once).
+	CoverageLap bool `json:"coverageLap,omitempty"`
+
 	// LookName is the player's Look (ADR 0072): how the map turns pixels
 	// into characters. Raw string so a hand-edited or newer-build value
 	// never fails the load; read through LookMode, which maps an absent or
 	// unknown value to Dots.
 	LookName string `json:"look,omitempty"`
+
+	// LookDefault is the look a player who never chose one starts on (#1077):
+	// set at start-up from the terminal (DetectLook), never written to
+	// settings.json, and never consulted once LookName holds a value, so a
+	// saved look, saved "dots" included, always wins.
+	LookDefault Look `json:"-"`
+
+	// GroundName is F6's choice of ground pictures in the solid looks (ADR
+	// 0080 decision 9): clouds and relief, relief only, clouds only, or
+	// neither. Raw string like LookName; read through GroundMode, which maps
+	// an absent or unknown value to both.
+	GroundName string `json:"ground,omitempty"`
 }
+
+// Ground is which of the solid looks' ground pictures show (ADR 0080
+// decision 9). Earth's close-up pattern is not one of them: it always shows.
+type Ground string
+
+const (
+	GroundAll    Ground = "clouds-relief"
+	GroundRelief Ground = "relief"
+	GroundClouds Ground = "clouds"
+	GroundNone   Ground = "none"
+)
+
+// GroundSteps is F6's cycle order.
+var GroundSteps = []Ground{GroundAll, GroundRelief, GroundClouds, GroundNone}
+
+// Label is the choice as the flash and the Settings row show it.
+func (g Ground) Label() string {
+	switch g {
+	case GroundRelief:
+		return "relief only"
+	case GroundClouds:
+		return "clouds only"
+	case GroundNone:
+		return "neither"
+	}
+	return "clouds and relief"
+}
+
+// Relief and Clouds say whether the choice shows each.
+func (g Ground) Relief() bool { return g == GroundAll || g == GroundRelief }
+func (g Ground) Clouds() bool { return g == GroundAll || g == GroundClouds }
+
+// GroundMode returns the effective choice: the saved one, both for anything
+// absent or unrecognised.
+func (s Settings) GroundMode() Ground {
+	switch g := Ground(s.GroundName); g {
+	case GroundRelief, GroundClouds, GroundNone:
+		return g
+	}
+	return GroundAll
+}
+
+// NextGround returns the step after cur, wrapping.
+func NextGround(cur Ground) Ground {
+	for i, g := range GroundSteps {
+		if g == cur {
+			return GroundSteps[(i+1)%len(GroundSteps)]
+		}
+	}
+	return GroundSteps[1]
+}
+
+// SetGround records an explicit choice, persisted verbatim.
+func (s *Settings) SetGround(g Ground) { s.GroundName = string(g) }
 
 // Look is how every picture turns its pixels into characters (ADR 0072).
 type Look string
@@ -232,12 +310,46 @@ func (l Look) Label() string {
 	return "dots"
 }
 
-// LookMode returns the effective Look: Dots when the field is absent, empty
-// or holds anything unrecognised.
+// LookMode returns the effective Look: the saved one; with nothing saved,
+// LookDefault (solid fine or dots); Dots for anything unrecognised.
 func (s Settings) LookMode() Look {
 	switch l := Look(s.LookName); l {
 	case LookSolidCoarse, LookSolidFine:
 		return l
+	case "":
+		if s.LookDefault == LookSolidFine {
+			return LookSolidFine
+		}
+	}
+	return LookDots
+}
+
+// DetectLook is the look a new player starts on (#1077, ADR 0072 decision 6):
+// solid fine where the terminal is known to draw the octant squares (Ghostty,
+// kitty, foot, Rex), dots everywhere else. Never solid coarse. tmux and
+// screen start in dots whatever sits behind them: they pass TERM_PROGRAM
+// through but not what the squares need. getenv is os.Getenv, or a fake.
+func DetectLook(getenv func(string) string) Look {
+	if getenv("TMUX") != "" || getenv("STY") != "" {
+		return LookDots
+	}
+	term := getenv("TERM")
+	for _, p := range []string{"tmux", "screen"} {
+		if strings.HasPrefix(term, p) {
+			return LookDots
+		}
+	}
+	switch getenv("TERM_PROGRAM") {
+	case "ghostty", "rex":
+		return LookSolidFine
+	}
+	for _, p := range []string{"xterm-ghostty", "xterm-kitty", "foot"} {
+		if strings.HasPrefix(term, p) {
+			return LookSolidFine
+		}
+	}
+	if getenv("KITTY_WINDOW_ID") != "" || getenv("GHOSTTY_RESOURCES_DIR") != "" {
+		return LookSolidFine
 	}
 	return LookDots
 }
@@ -415,6 +527,20 @@ func (s Settings) ChipEnabled(c Chip) bool {
 		return true
 	}
 	return v
+}
+
+// CycleCoverage steps the coverage row now -> over a lap -> off -> now.
+func (s *Settings) CycleCoverage() {
+	switch {
+	case s.CoverageLap: // lap -> off
+		s.CoverageLap = false
+		s.SetChip(ChipCoverageNow, false)
+	case s.ChipEnabled(ChipCoverageNow): // now -> lap
+		s.CoverageLap = true
+		s.SetChip(ChipCoverageNow, false)
+	default: // off -> now
+		s.SetChip(ChipCoverageNow, true)
+	}
 }
 
 // SetChip records an explicit visibility for c, allocating the override

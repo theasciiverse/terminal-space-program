@@ -609,6 +609,98 @@ func TestLookDefaultsToDotsCyclesAndRoundTrips(t *testing.T) {
 	}
 }
 
+// F6 (ADR 0080 decision 9): both by default and for anything unknown, four
+// steps that wrap, each step's relief and clouds, and the choice round-trips
+// (an unset one costs no bytes).
+func TestGroundDefaultsToBothStepsAndRoundTrips(t *testing.T) {
+	for _, raw := range []string{"", "bogus", "RELIEF"} {
+		if got := (Settings{GroundName: raw}).GroundMode(); got != GroundAll {
+			t.Errorf("ground %q reads %q, want clouds-relief", raw, got)
+		}
+	}
+	want := map[Ground][3]any{ // next, relief, clouds
+		GroundAll: {GroundRelief, true, true}, GroundRelief: {GroundClouds, true, false},
+		GroundClouds: {GroundNone, false, true}, GroundNone: {GroundAll, false, false},
+	}
+	for g, w := range want {
+		if NextGround(g) != w[0] || g.Relief() != w[1] || g.Clouds() != w[2] {
+			t.Errorf("%q: next %q relief %v clouds %v, want %v", g, NextGround(g), g.Relief(), g.Clouds(), w)
+		}
+	}
+	if NextGround("bogus") != GroundRelief {
+		t.Error("an unknown ground does not step as both")
+	}
+	if strings.Contains(string(mustJSON(t, Default())), "ground") {
+		t.Error("an unset ground must cost no bytes on disk")
+	}
+	withConfigRoot(t, "")
+	s := Default()
+	for _, g := range GroundSteps {
+		s.SetGround(g)
+		if err := Save(s); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := Load(); got.GroundMode() != g {
+			t.Errorf("round trip = %q, want %q", got.GroundMode(), g)
+		}
+	}
+}
+
+// #1077: the look a player with none saved starts on comes from the terminal:
+// solid fine in the ones known to draw it, dots elsewhere, never coarse; tmux
+// and screen are dots even with a known TERM_PROGRAM behind them; a saved look
+// (saved "dots" included) beats the default; and the default is never written.
+func TestStartingLookFollowsTheTerminalAndASavedLookWins(t *testing.T) {
+	env := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return func(k string) string { return m[k] }
+	}
+	for _, c := range []struct {
+		name string
+		env  func(string) string
+		want Look
+	}{
+		{"nothing set", env(), LookDots},
+		{"rex", env("TERM_PROGRAM", "rex", "TERM", "xterm-256color"), LookSolidFine},
+		{"ghostty by program", env("TERM_PROGRAM", "ghostty"), LookSolidFine},
+		{"ghostty by TERM", env("TERM", "xterm-ghostty"), LookSolidFine},
+		{"kitty by TERM", env("TERM", "xterm-kitty"), LookSolidFine},
+		{"kitty by window id", env("KITTY_WINDOW_ID", "3", "TERM", "xterm-256color"), LookSolidFine},
+		{"foot", env("TERM", "foot-direct"), LookSolidFine},
+		{"apple terminal", env("TERM_PROGRAM", "Apple_Terminal"), LookDots},
+		{"iterm", env("TERM_PROGRAM", "iTerm.app"), LookDots},
+		{"tmux inside rex", env("TERM_PROGRAM", "rex", "TMUX", "/tmp/tmux-1/default,1,0", "TERM", "screen-256color"), LookDots},
+		{"tmux by TERM only", env("TERM_PROGRAM", "ghostty", "TERM", "tmux-256color"), LookDots},
+		{"screen by STY", env("TERM_PROGRAM", "rex", "STY", "12.pts-0"), LookDots},
+		{"screen by TERM", env("TERM_PROGRAM", "rex", "TERM", "screen"), LookDots},
+	} {
+		if got := DetectLook(c.env); got != c.want {
+			t.Errorf("%s: DetectLook = %q, want %q", c.name, got, c.want)
+		}
+		if got := DetectLook(c.env); got == LookSolidCoarse {
+			t.Errorf("%s: a new player must never start on solid coarse", c.name)
+		}
+	}
+	// Nothing saved: the default shows. Anything saved: it wins, "dots" too.
+	if got := (Settings{LookDefault: LookSolidFine}).LookMode(); got != LookSolidFine {
+		t.Errorf("no saved look, default solid fine: got %q", got)
+	}
+	for _, saved := range []Look{LookDots, LookSolidCoarse, LookSolidFine} {
+		if got := (Settings{LookName: string(saved), LookDefault: LookSolidFine}).LookMode(); got != saved {
+			t.Errorf("saved %q lost to the default: got %q", saved, got)
+		}
+	}
+	if got := (Settings{LookName: "bogus", LookDefault: LookSolidFine}).LookMode(); got != LookDots {
+		t.Errorf("an unrecognised saved value reads %q, want dots", got)
+	}
+	if strings.Contains(string(mustJSON(t, Settings{LookDefault: LookSolidFine})), "solid") {
+		t.Error("the starting default was written to settings.json")
+	}
+}
+
 func mustJSON(t *testing.T, s Settings) []byte {
 	t.Helper()
 	b, err := json.Marshal(s)
@@ -616,4 +708,27 @@ func mustJSON(t *testing.T, s Settings) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// ADR 0078 decision 5: the coverage row cycles now -> over a lap -> off ->
+// now, starts on now, and the lap step survives a save and load.
+func TestCycleCoverage(t *testing.T) {
+	s := Default()
+	if !s.ChipEnabled(ChipCoverageNow) || s.CoverageLap {
+		t.Fatalf("default is not the now step: %+v", s)
+	}
+	for i, want := range []struct{ now, lap bool }{{false, true}, {false, false}, {true, false}, {false, true}} {
+		s.CycleCoverage()
+		if s.ChipEnabled(ChipCoverageNow) != want.now || s.CoverageLap != want.lap {
+			t.Fatalf("press %d: now=%v lap=%v, want %v", i+1, s.ChipEnabled(ChipCoverageNow), s.CoverageLap, want)
+		}
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Settings
+	if err := json.Unmarshal(b, &back); err != nil || !back.CoverageLap || back.ChipEnabled(ChipCoverageNow) {
+		t.Errorf("round trip lost the lap step: %+v (%v)", back, err)
+	}
 }

@@ -38,6 +38,10 @@ type Spacecraft struct {
 	// Persisted.
 	Raise *RaiseOrder
 
+	// DeployedBy is the ID of the vessel that released this one with Y, 0 for
+	// any other (#1169): how L finds the ring its carrier is building. Persisted.
+	DeployedBy uint64
+
 	Name    string
 	DryMass float64 // kg
 	Fuel    float64 // kg
@@ -250,6 +254,12 @@ type Spacecraft struct {
 	// component. Read it through NewestSeamStart.
 	NewestSeam int
 
+	// PortAim (ADR 0074 decision 5) is the port of THIS vessel the active
+	// vessel's target aims at (a PortKey), "" for auto. Set by the World from
+	// Target.Port; never saved. VesselPortGeometry reads it so every gate, the
+	// magnet and the Proximity chip pick the aimed port, not the nearest.
+	PortAim string
+
 	// Landed (v0.9.2+): true when the craft is parked on the
 	// primary's surface co-rotating with the ground. While Landed,
 	// the integrator bypasses gravity / drag / thrust and recomputes
@@ -411,6 +421,12 @@ type Spacecraft struct {
 	PortPitchTrim float64
 	PortYawTrim   float64
 
+	// NavTrimStash holds the pitch trim + heading pair of each nav-mode slot
+	// that is not live (index = sim.navTrimSlot: SURF and ORBIT share 0, TGT
+	// 1, PORT 2, SITE 3). Session-only: not in the save envelope; the saved
+	// pair is the live PitchTrim/HeadingTrim of the saved nav mode.
+	NavTrimStash [4][2]float64 // {PitchTrim, HeadingTrim}
+
 	// Stages (v0.9.1+) is the source of truth for dry mass /
 	// propellant / engine numbers. Stages[0] is the BOTTOM stage
 	// (the currently-firing engine + the next to be jettisoned by
@@ -533,6 +549,31 @@ type DockedComponent struct {
 	// pointer because nil (a record from an older save) must mean Inertial,
 	// not Prograde, the zero BurnMode.
 	AttitudeMode *BurnMode
+
+	// Mate (ADR 0074) says which port of which other component this one
+	// hangs on (the tree is rooted at component 0, so a host can have a higher
+	// index after a re-root). nil is the legacy chain: component k sits on the far end of
+	// component k-1, top to top. Not in the save wire before schema 26, so a
+	// reload reads every composite as a legacy chain (the stages and names
+	// survive; the picture and the free ports go back to the chain's).
+	Mate *DockMate
+
+	// DockedEnds lists this part's own ends (top, bottom, side-a, side-b)
+	// whose seam was made by two vessels docking in flight. It is a mark on
+	// the END, not on child or host, so it stays true when a release or a
+	// re-root swaps which side of the seam is the child. nil (a spawned stack
+	// or pack, or a save from before the mark) says nothing: SeamIsDock then
+	// falls back to the CraftID rule. Not in the save wire yet (schema 26).
+	DockedEnds []string
+}
+
+// DockMate is one seam of the mate tree: End is the end of THIS component at
+// the seam (top, bottom, side-a, side-b), Host the component index it hangs
+// on, HostEnd that component's end at the seam.
+type DockMate struct {
+	End     string
+	Host    int
+	HostEnd string
 }
 
 // AsDockedComponent captures s's identity + capacity fields into a

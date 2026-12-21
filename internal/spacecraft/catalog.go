@@ -29,7 +29,7 @@ import (
 // and need the catalog only at spawn time, so the loadout catalog is not
 // wired into BodyCatalogHash.
 
-//go:embed data/components.json data/parts.json data/loadouts.json data/subassemblies/*.json
+//go:embed data/components.json data/parts.json data/loadouts.json data/shapes.json data/subassemblies/*.json
 var catalogFS embed.FS
 
 // Part is a normalized, data-authored atomic stage — engine + tank +
@@ -41,10 +41,13 @@ var catalogFS embed.FS
 // itself a composition of finer components (engine / tank / decoupler /
 // antenna) at the VAB cycle (4).
 type Part struct {
-	ID    string `json:"id"`
-	Name  string `json:"name,omitempty"`
-	Glyph string `json:"glyph,omitempty"`
-	Color string `json:"color,omitempty"`
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+	// FullName is what the VAB prints when Name is shorthand (F9-S1); the
+	// vessel's stage keeps Name, which saves match on (Jason, 2026-12-14).
+	FullName string `json:"full_name,omitempty"`
+	Glyph    string `json:"glyph,omitempty"`
+	Color    string `json:"color,omitempty"`
 	// Tier is the configurator's one-word grouping hint ("booster",
 	// "sustainer", "transfer", "payload", "tug") — purely descriptive,
 	// carried over from StageModule.Tier. Not part of the runtime Stage.
@@ -80,9 +83,12 @@ type Part struct {
 	LaunchSpriteWidthPx int `json:"launch_sprite_width_px,omitempty"`
 	// DiameterM is the published hull diameter in metres (ADR 0061); 0 means
 	// the sprite rule (max(width px, 4) x 1.5 m).
-	DiameterM           float64 `json:"diameter_m,omitempty"`
-	LaunchSpriteColor   string  `json:"launch_sprite_color,omitempty"`
-	LaunchSpriteHasLegs bool    `json:"launch_sprite_has_legs,omitempty"`
+	DiameterM float64 `json:"diameter_m,omitempty"`
+	// Shape names the part's outside in PartShapes (ADR 0080); empty or
+	// ShapePlain is a plain cylinder.
+	Shape               string `json:"shape,omitempty"`
+	LaunchSpriteColor   string `json:"launch_sprite_color,omitempty"`
+	LaunchSpriteHasLegs bool   `json:"launch_sprite_has_legs,omitempty"`
 	// LaunchSpriteDerived is set by applyDerivedSprite when it fills any
 	// sprite field; never read from a catalog file.
 	LaunchSpriteDerived bool   `json:"-"`
@@ -147,15 +153,23 @@ type Part struct {
 }
 
 // PartPort is one docking port on a catalog part. End says where on the
-// stack it sits; "top" (the nose, away from the engine) is the only end
-// ADR 0053 defines, and an entry with any other end is ignored by
-// the Stage (ToStage keeps only "top") until a later ADR gives it a place.
+// stack it sits: "top" (the nose, away from the engine), "bottom" (the far
+// end), "side-a" / "side-b" (the radial ports, ADR 0074). An entry with any
+// other end is ignored by the Stage.
 type PartPort struct {
 	End string `json:"end"`
 }
 
 // PortEndTop is the nose: the end of the stack away from the engine.
 const PortEndTop = "top"
+
+// The other port ends (ADR 0074): the stage's far end and the two radial
+// sides, side-a being unit(orbit normal x nose) and side-b its opposite.
+const (
+	PortEndBottom = "bottom"
+	PortEndSideA  = "side-a"
+	PortEndSideB  = "side-b"
+)
 
 // Antenna is the forward-compatible (ADR 0027) per-part antenna attribute:
 // kind is "none" | "direct" | "relay"; a direct antenna can use the
@@ -283,6 +297,7 @@ func (p Part) ToStage() Stage {
 		LaunchSpriteRowsPx:   p.LaunchSpriteRowsPx,
 		LaunchSpriteWidthPx:  p.LaunchSpriteWidthPx,
 		DiameterM:            p.DiameterM,
+		Shape:                p.Shape,
 		LaunchSpriteColor:    p.LaunchSpriteColor,
 		LaunchSpriteDerived:  p.LaunchSpriteDerived,
 		FuelType:             p.FuelType,
@@ -626,11 +641,12 @@ func buildPortIndex(parts map[string]Part, defs []LoadoutDef) portIndex {
 	return idx
 }
 
-// topPorts keeps the ports ADR 0053 knows how to place (the nose).
+// topPorts keeps the ports the game knows how to place (the four ends).
 func topPorts(in []PartPort) []PartPort {
 	var out []PartPort
 	for _, p := range in {
-		if p.End == PortEndTop {
+		switch p.End {
+		case PortEndTop, PortEndBottom, PortEndSideA, PortEndSideB:
 			out = append(out, p)
 		}
 	}

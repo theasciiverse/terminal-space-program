@@ -3,6 +3,7 @@ package screens
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jasonfen/terminal-space-program/internal/orbital"
 	"github.com/jasonfen/terminal-space-program/internal/render"
@@ -21,6 +22,8 @@ import (
 func newInspectTestView(cols, rows int) *OrbitView {
 	v := NewOrbitView(ghostTestTheme())
 	v.Resize(cols, rows)
+	// hold the vessel blink on its own colour: the pink half, not the orbit-yellow half
+	v.blinkNow = func() time.Time { return time.UnixMilli(1000) }
 	return v
 }
 

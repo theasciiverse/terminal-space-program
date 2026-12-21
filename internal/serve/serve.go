@@ -532,10 +532,9 @@ func (s *Server) newGuestApp(fp string) (*tui.App, error) {
 		// Reconnects (the branch above) keep their own stored time.
 		//
 		// The relabel runs in BOTH directions (#566): the fresh app opens
-		// at the next lunar-transfer window, whose date depends on the
-		// seed orbit's plane (J2000+4d equatorial, +12d at 51.6 deg).
-		// A forward-only relabel left a joiner days AHEAD of a young
-		// group whenever that window landed after the group's clock.
+		// on the fresh-game date (#1077), which can be ahead of a young
+		// group's clock as well as behind it. A forward-only relabel left
+		// a joiner days AHEAD of a young group.
 		if j, ok := s.joinTime(); ok {
 			app.World().Clock.SimTime = j
 		}
@@ -554,13 +553,21 @@ func (s *Server) newGuestApp(fp string) (*tui.App, error) {
 		return nil
 	})
 	var look settings.Look
+	var ground settings.Ground
 	if p, err := s.store.FindPlayer(fp); err == nil {
-		look = settings.Look(p.Look)
+		look, ground = settings.Look(p.Look), settings.Ground(p.Ground)
 	}
 	app.SetGuestLook(look, func(l settings.Look) error {
 		err := s.store.SetLook(fp, string(l))
 		if err != nil {
 			log.Printf("save: %s's look not saved: %v", s.nameFor(fp), err)
+		}
+		return err
+	})
+	app.SetGuestGround(ground, func(g settings.Ground) error {
+		err := s.store.SetGround(fp, string(g))
+		if err != nil {
+			log.Printf("save: %s's ground not saved: %v", s.nameFor(fp), err)
 		}
 		return err
 	})

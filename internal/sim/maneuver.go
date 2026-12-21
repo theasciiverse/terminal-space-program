@@ -3323,6 +3323,12 @@ func (w *World) executeDueNodesFor(c *spacecraft.Spacecraft) {
 				BurnDirUnit:      burnDir,
 				PlannedDV:        n.DV,
 				NodeIndex:        idx,
+				EndPeriodSec:     n.EndPeriodSec,
+			}
+			if n.EndPeriodSec > 0 {
+				// The period ends this burn, not the clock: the window is only
+				// the backstop for a nose that never comes round.
+				c.ActiveBurn.EndTime = n.BurnEnd().Add(n.Duration + spacingBurnSlack)
 			}
 			startRow := "burn start: node %d, Δv %s"
 			switch n.AdvisoryKey {
@@ -3790,6 +3796,11 @@ func (w *World) ArrivalCapturePreview() (CapturePreview, bool) {
 	// Threshold is 5× target radius — generous, captures the
 	// "we're inside the body" case while still letting genuine
 	// SOI-edge encounters through to the exact path.
+	// A path that ended on the surface comes out of the propagator at rest:
+	// there is no arrival to preview, and 0 m/s is not one (#1068).
+	if captureState.V.Norm() == 0 {
+		return CapturePreview{}, false
+	}
 	rThreshold := capturePrimary.RadiusMeters() * 5
 	if captureState.R.Norm() < rThreshold {
 		return w.approximateCapturePreview(captureState, capturePrimary, captureTime, captureIdx), true

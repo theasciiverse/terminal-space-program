@@ -3,7 +3,9 @@ package screens
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -67,6 +69,10 @@ const (
 	// the disk round.
 	navballBaseDiskRows = 12
 	navballBaseDiskCols = 2 * navballBaseDiskRows
+	// navballMaxDiskRows: at 10 degrees a row the rim of an 18 row disk is
+	// 90 degrees from the nose; a bigger disk would show more than a
+	// hemisphere (ground ring on the pad, markers vanishing inside the rim).
+	navballMaxDiskRows  = 18
 	navballLabelW       = 3                     // label field, e.g. "PRO" / "T- "
 	navballBtnW         = 1 + 1 + navballLabelW // glyph + sep + label = 5
 	navballBtnRows      = 2                     // each SAS button is at least 2 rows tall
@@ -141,6 +147,9 @@ func navballGeometryCapped(canvasRows, maxPanelRows, maxPanelCols int) navballGe
 	// panelW = glyph column + disk + 2 (disk padding) + 2 (border).
 	if maxDisk := (maxPanelCols - navballGlyphColW - 4) / 2; rows > maxDisk {
 		rows = maxDisk
+	}
+	if rows > navballMaxDiskRows {
+		rows = navballMaxDiskRows
 	}
 	if rows < navballBaseDiskRows {
 		rows = navballBaseDiskRows // never below the Design Size disk
@@ -222,7 +231,7 @@ func sasTagLabel(instantSAS bool) string {
 // Every assembled line is exactly g.innerW cells wide so the
 // caller's splitStyledCells / overlayStyledBlock splice stays
 // aligned (the historical right-border-drop invariant).
-func (v *OrbitView) buildNavballPanel(g navballGeom, disk string, mode sim.NavMode, instantSAS, rcsActive bool, noseLine string) (string, []navballControlBox) {
+func (v *OrbitView) buildNavballPanel(g navballGeom, disk string, mode sim.NavMode, instantSAS, rcsActive bool, noseLine string, hdg float64, hdgOK bool) (string, []navballControlBox) {
 	pad := func(s string, w int) string {
 		n := lipgloss.Width(s)
 		if n >= w {
@@ -317,6 +326,11 @@ func (v *OrbitView) buildNavballPanel(g navballGeom, disk string, mode sim.NavMo
 	// pair, the rest blank — but every row of the pair gets a hit
 	// box (same id) so the whole 2-row block is clickable.
 	diskLines := strings.Split(disk, "\n")
+	var strip []string
+	if hdgOK {
+		t, l := headingStrip(g.diskRegionW, hdg)
+		strip = []string{t, l}
+	}
 	for j := 0; j < g.bodyRows; j++ {
 		bi, first := g.buttonRow(j)
 		b := navballAxisRow[bi]
@@ -336,6 +350,12 @@ func (v *OrbitView) buildNavballPanel(g navballGeom, disk string, mode sim.NavMo
 		if di := j - g.diskTopPad; di >= 0 && di < g.diskRows && di < len(diskLines) {
 			region = center(diskLines[di], g.diskRegionW)
 		}
+		// The heading strip sits in the two blank rows under the disk.
+		if strip != nil {
+			if si := j - (g.diskTopPad + g.diskRows); si == 0 || si == 1 {
+				region = strip[si]
+			}
+		}
 		lines = append(lines, face+" "+region) // btnW + gutter + regionW = innerW
 		boxes = append(boxes, navballControlBox{
 			id:       b.id,
@@ -353,6 +373,45 @@ func (v *OrbitView) buildNavballPanel(g navballGeom, disk string, mode sim.NavMo
 	return panel, boxes
 }
 
+// headingStrip draws the two-row compass scale under the disk, w cells wide
+// with the nose heading hdg under the "▼" at column w/2 (the ball's centre
+// column). 5 degrees per cell (2 cells per 10 degrees, the ball's own scale
+// at its centre); ticks every 10 degrees, labels every 30, a label that
+// would be cut at an edge is dropped. Rounding: the scale shifts by
+// floor(hdg/5 + 0.5) whole cells, so a heading exactly between two cells
+// always lands on the higher one (stable, no flicker at 2.5 degrees).
+func headingStrip(w int, hdg float64) (ticks, labels string) {
+	const cells = 72 // 360 / 5
+	mod := func(a int) int { return ((a % cells) + cells) % cells }
+	shift := mod(int(math.Floor(hdg/5 + 0.5)))
+	c := w / 2
+	grid := lipgloss.NewStyle().Foreground(render.ColorNavballGrid)
+	tk := make([]string, w)
+	lb := make([]string, w)
+	for x := range tk {
+		tk[x], lb[x] = " ", " "
+		if mod(x-c+shift)%2 == 0 {
+			tk[x] = grid.Render("╵")
+		}
+	}
+	tk[c] = lipgloss.NewStyle().Foreground(render.ColorNavballCentreRung).Render("▼")
+	names := [12]string{"N", "030", "060", "E", "120", "150", "S", "210", "240", "W", "300", "330"}
+	for k, n := range names {
+		off := mod(6*k - shift)
+		if off >= cells/2 {
+			off -= cells
+		}
+		start := c + off - len(n)/2
+		if start < 0 || start+len(n) > w {
+			continue
+		}
+		for i, r := range n {
+			lb[start+i] = grid.Render(string(r))
+		}
+	}
+	return strings.Join(tk, ""), strings.Join(lb, "")
+}
+
 // splitStyledCells splits an ANSI-styled line into exactly one
 // self-contained string per visible terminal cell, so len(result)
 // always equals the line's display width and a cell-boundary splice
@@ -365,53 +424,69 @@ func (v *OrbitView) buildNavballPanel(g navballGeom, disk string, mode sim.NavMo
 // multi-rune runs (a stray zero-width reset cell per run), inflating
 // the count and shoving right-edge cells off the splice — the
 // missing panel border bug.
+//
+// It works on the line's bytes and hands back pieces of the line itself where
+// it can (a plain cell always; a styled cell when the line already holds it as
+// `set, rune, reset`, which is how the canvas writes a cell whose colours
+// differ from its neighbours'). The HUD splices about 60 canvas rows a frame,
+// and building each cell from runes cost 23 microseconds a row when every cell
+// has its own colours (#1118).
 func splitStyledCells(s string) []string {
-	rs := []rune(s)
 	const sgrReset = "\x1b[0m"
-	// readCSI returns the full CSI sequence at rs[i] (ESC '[' … final
-	// byte @–~) and whether it's an SGR reset (`ESC[0m` / `ESC[m`).
-	readCSI := func(i int) (seq string, next int, isReset bool) {
-		j := i + 1
-		var b strings.Builder
-		b.WriteRune(rs[i])
-		if j < len(rs) && rs[j] == '[' {
-			b.WriteRune(rs[j])
-			j++
-		}
-		var params strings.Builder
-		for j < len(rs) {
-			c := rs[j]
-			b.WriteRune(c)
-			j++
-			if c >= '@' && c <= '~' {
-				reset := c == 'm' &&
-					(params.Len() == 0 || params.String() == "0")
-				return b.String(), j, reset
+	cells := make([]string, 0, min(len(s), 160)) // a line is rarely wider
+	// active is the SGR in force. While it is one unbroken piece of s it is
+	// s[activeAt:activeEnd]; activeEnd is -1 once it had to be joined up.
+	active, activeAt, activeEnd := "", 0, -1
+	// last is the cell built for the rune s[lastAt:lastEnd] under the SGR still
+	// in force: a run of one rune in one style (a filled row) is one string.
+	last, lastAt, lastEnd := "", -1, 0
+	for i := 0; i < len(s); {
+		if s[i] == 0x1b {
+			lastAt = -1
+			// One CSI sequence: ESC, '[', parameters, a final byte @ to ~.
+			j := i + 1
+			if j < len(s) && s[j] == '[' {
+				j++
 			}
-			params.WriteRune(c)
-		}
-		return b.String(), j, false
-	}
-	var cells []string
-	var activeSGR strings.Builder
-	i := 0
-	for i < len(rs) {
-		if rs[i] == 0x1b {
-			seq, j, isReset := readCSI(i)
-			if isReset {
-				activeSGR.Reset()
-			} else {
-				activeSGR.WriteString(seq) // accumulate stacked styles
+			params, isReset := j, false
+			for j < len(s) {
+				c := s[j]
+				j++
+				if c >= '@' && c <= '~' {
+					isReset = c == 'm' && (j-1 == params || s[params:j-1] == "0")
+					break
+				}
+			}
+			switch {
+			case isReset:
+				active, activeEnd = "", -1
+			case active == "":
+				active, activeAt, activeEnd = s[i:j], i, j
+			case activeEnd == i:
+				active, activeEnd = s[activeAt:j], j // stacked styles, side by side
+			default:
+				active, activeEnd = active+s[i:j], -1
 			}
 			i = j
 			continue
 		}
-		if activeSGR.Len() == 0 {
-			cells = append(cells, string(rs[i]))
-		} else {
-			cells = append(cells, activeSGR.String()+string(rs[i])+sgrReset)
+		r, size := utf8.DecodeRuneInString(s[i:])
+		cell := s[i : i+size]
+		if r == utf8.RuneError && size == 1 {
+			cell = string(utf8.RuneError) // a stray byte: one cell, as []rune made it
 		}
-		i++
+		switch {
+		case active == "":
+		case activeEnd == i && r != utf8.RuneError && strings.HasPrefix(s[i+size:], sgrReset):
+			cell = s[activeAt : i+size+len(sgrReset)]
+		case lastAt >= 0 && s[lastAt:lastEnd] == s[i:i+size]:
+			cell = last
+		default:
+			cell = active + cell + sgrReset
+			last, lastAt, lastEnd = cell, i, i+size
+		}
+		cells = append(cells, cell)
+		i += size
 	}
 	return cells
 }
@@ -452,8 +527,80 @@ func overlayStyledBlock(base []string, block string, atRow, atCol, baseCols int)
 // navballPanelMarkers is a thin pass-through kept here so the panel's
 // data dependency on sim is colocated with its rendering. It exists
 // to make the Render() call site read as panel-scoped.
-func navballPanelDisk(g navballGeom, w *sim.World, subLat, subLon float64, look widgets.Look) string {
-	return render.NavballStringBlocks(g.diskCols, g.diskRows, subLat, subLon, w.NavballMarkers(), widgets.SolidBlock(look))
+func navballPanelDisk(g navballGeom, w *sim.World, subLat, subLon float64, look widgets.Look, rungFrame bool) string {
+	markers := w.NavballMarkers()
+	for i := range markers {
+		markers[i].RungFrame = rungFrame // the held marker's blink phase
+	}
+	return render.NavballStringBlocks(g.diskCols, g.diskRows, subLat, subLon, markers, widgets.SolidBlock(look))
+}
+
+// navballDiskQuantDeg buckets a marker's position in the ball memo: one dot
+// on the ball is 2.5 degrees (10 degrees a 4-dot row), so 0.05 degrees is a
+// fiftieth of a dot.
+const navballDiskQuantDeg = 0.05
+
+// navballDiskMemo is the last ball drawn and what it was drawn from.
+type navballDiskMemo struct {
+	key  string
+	disk string
+}
+
+// cachedNavballPanelDisk is navballPanelDisk behind a one-slot memo: the ball
+// is redrawn only when the (already dead-banded) sub-observer, a marker, the
+// look or the blink phase changes. With a steady attitude that is no frame.
+func (v *OrbitView) cachedNavballPanelDisk(g navballGeom, w *sim.World, subLat, subLon float64, look widgets.Look, rungFrame bool) string {
+	markers := w.NavballMarkers()
+	for i := range markers {
+		markers[i].RungFrame = rungFrame
+	}
+	if key := navballDiskKey(g, subLat, subLon, look, rungFrame, markers); v.navDisk.key != key || v.navDisk.disk == "" {
+		v.navDisk = navballDiskMemo{key: key, disk: render.NavballStringBlocks(g.diskCols, g.diskRows, subLat, subLon, markers, widgets.SolidBlock(look))}
+		v.navDiskComputes++
+	}
+	return v.navDisk.disk
+}
+
+// navballDiskKey names everything NavballStringBlocks reads: the ball size,
+// the sub-observer, the look, the blink phase and each marker's position
+// (bucketed), glyph, colour and held flag.
+func navballDiskKey(g navballGeom, subLat, subLon float64, look widgets.Look, rungFrame bool, markers []render.NavballMarker) string {
+	b := make([]byte, 0, 64+24*len(markers))
+	b = strconv.AppendInt(b, int64(g.diskCols), 10)
+	b = append(b, 'x')
+	b = strconv.AppendInt(b, int64(g.diskRows), 10)
+	b = append(b, '|')
+	b = strconv.AppendUint(b, math.Float64bits(subLat), 16)
+	b = append(b, '|')
+	b = strconv.AppendUint(b, math.Float64bits(subLon), 16)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, int64(look), 10)
+	if rungFrame {
+		b = append(b, 'r')
+	}
+	for i := range markers {
+		m := &markers[i]
+		b = append(b, '|')
+		latQ := int64(math.Round(m.LatDeg / navballDiskQuantDeg))
+		lonQ := int64(math.Round(m.LonDeg / navballDiskQuantDeg))
+		half := int64(180 / navballDiskQuantDeg)
+		if latQ >= half/2 || latQ <= -half/2 {
+			lonQ = 0 // a pole is one point: its longitude is rounding noise
+		} else if lonQ == -half {
+			lonQ = half // -180 and 180 are one meridian
+		}
+		b = strconv.AppendInt(b, latQ, 10)
+		b = append(b, '/')
+		b = strconv.AppendInt(b, lonQ, 10)
+		b = append(b, '/')
+		b = strconv.AppendInt(b, int64(m.Glyph), 10)
+		b = append(b, '/')
+		b = append(b, m.Color...)
+		if m.Held {
+			b = append(b, 'h')
+		}
+	}
+	return string(b)
 }
 
 // navballReadoutLabel is the measured nose line shown beside "⊕ PRO"

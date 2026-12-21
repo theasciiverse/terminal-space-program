@@ -1,6 +1,8 @@
 package render
 
 import (
+	"fmt"
+	"image"
 	"math"
 
 	"github.com/charmbracelet/lipgloss"
@@ -10,7 +12,7 @@ import (
 
 // Data-driven body-texture engine (ADR 0024). A single generic shader
 // consumes a bodies.Texture spec, replacing the per-body Go functions
-// dispatched by `switch b.ID` in bodyTextureBase. PR1 renders the
+// dispatched by `switch b.ID` in the old bodyTextureBase. PR1 renders the
 // ellipse kinds (continents / craters / spots) and bands over a base
 // color; mask / limb-tint / star kinds are carried in the schema but
 // not yet drawn (ADR 0024 rollout PR3).
@@ -67,6 +69,11 @@ type compiledTexture struct {
 	limbTint    lipgloss.Color
 	hasLimbTint bool
 	star        *compiledStar
+	mapImg      *image.Paletted  // equirectangular surface map (ADR 0076), nil for the shape kinds
+	mapColors   []lipgloss.Color // mapImg's palette as hex colours
+	pattern     bool             // the invented ground up close (ADR 0080), map bodies only
+	relief      *reliefMap       // slopes from real heights (ADR 0080), nil for none
+	clouds      bool             // drifting clouds (ADR 0080), map bodies only
 }
 
 // compileTexture turns a JSON texture spec into a per-pixel-ready form.
@@ -77,6 +84,16 @@ type compiledTexture struct {
 // shouldn't be able to divide by zero).
 func compileTexture(t *bodies.Texture, fallbackBase string) *compiledTexture {
 	ct := &compiledTexture{base: parseColor(t.Base, parseColor(fallbackBase, ColorMoonHighland))}
+	if t.MapImg != nil {
+		ct.mapImg, ct.pattern, ct.clouds = t.MapImg, t.Pattern, t.Clouds
+		if t.ReliefImg != nil {
+			ct.relief = reliefFor(t.ReliefImg, t.ReliefStep)
+		}
+		for _, c := range t.MapImg.Palette {
+			r, g, b, _ := c.RGBA()
+			ct.mapColors = append(ct.mapColors, lipgloss.Color(fmt.Sprintf("#%02X%02X%02X", r>>8, g>>8, b>>8)))
+		}
+	}
 	for _, b := range t.Bands {
 		ct.bands = append(ct.bands, compiledBand{
 			latMin: b.LatMin, latMax: b.LatMax,
@@ -182,6 +199,12 @@ func (ct *compiledTexture) colorAt(dx, dy, pxRadius int, subLatDeg, subLonDeg, s
 		return ct.star.colorAt(dx, dy, pxRadius, subLatDeg, subLonDeg, screenUpX, screenUpY)
 	}
 	lat, lon, ok := projectPixelToLatLon(dx, dy, pxRadius, subLatDeg, subLonDeg, screenUpX, screenUpY)
+	return ct.surfaceAt(lat, lon, ok, dx, dy, pxRadius)
+}
+
+// surfaceAt is colorAt for a pixel already placed at (lat, lon, ok) by
+// projectPixelToLatLon; not for a star, which colorAt handles itself.
+func (ct *compiledTexture) surfaceAt(lat, lon float64, ok bool, dx, dy, pxRadius int) lipgloss.Color {
 	color := ct.base
 	for _, b := range ct.bands {
 		if lat >= b.latMin && lat < b.latMax {
@@ -190,7 +213,17 @@ func (ct *compiledTexture) colorAt(dx, dy, pxRadius int, subLatDeg, subLonDeg, s
 		}
 	}
 	if !ok {
+		if ct.mapImg != nil { // a pole: latitude is exact, longitude is whatever
+			color = ct.mapAt(lat, 0)
+		}
+		// A boundary pixel the projection cannot place keeps its haze (#1077).
+		if ct.hasLimbTint && inLimbRing(dx, dy, pxRadius) {
+			return ct.limbTint
+		}
 		return color
+	}
+	if ct.mapImg != nil {
+		color = ct.mapAt(lat, lon)
 	}
 	for _, region := range ct.mask {
 		if pointInLatLonPolygon(lat, lon, region.verts) {
@@ -217,13 +250,24 @@ func (ct *compiledTexture) colorAt(dx, dy, pxRadius int, subLatDeg, subLonDeg, s
 		}
 	}
 	if ct.hasLimbTint {
-		nx := float64(dx) / float64(pxRadius)
-		ny := float64(dy) / float64(pxRadius)
-		if nx*nx+ny*ny > limbTintThreshold {
+		if inLimbRing(dx, dy, pxRadius) {
 			color = ct.limbTint
 		}
 	}
 	return color
+}
+
+// inLimbRing reports whether disk pixel (dx, dy) lies in the outer ring the
+// haze is painted on: the outer 8% of r squared (about 0.04 r thick), but never
+// thinner than one pixel, so the haze is one continuous edge on a small disk
+// too (#1077). Every in-disk pixel with a neighbour outside the disk is in it.
+func inLimbRing(dx, dy, pxRadius int) bool {
+	r := float64(pxRadius)
+	inner := r * math.Sqrt(limbTintThreshold)
+	if r-inner < 1 {
+		inner = r - 1
+	}
+	return float64(dx*dx+dy*dy) > inner*inner
 }
 
 // colorAt shades a star surface: concentric limb darkening (core →
@@ -283,4 +327,19 @@ func ellipseNorm(lat, lon float64, c continentEllipse) float64 {
 		dlon += 360
 	}
 	return (dlat/c.aLat)*(dlat/c.aLat) + (dlon/c.aLon)*(dlon/c.aLon)
+}
+
+// mapAt is the map kind's sampler (ADR 0076): the palette colour of the texel
+// holding (lat, lon). Longitude wraps at the date line; latitude clamps at the
+// poles. A texel owns its west and north edge, so -180 and 180 are both column
+// 0 and 90 is row 0.
+func (ct *compiledTexture) mapAt(lat, lon float64) lipgloss.Color {
+	b := ct.mapImg.Bounds()
+	w, h := b.Dx(), b.Dy()
+	x := int(math.Floor((lon+180)/360*float64(w))) % w
+	if x < 0 {
+		x += w
+	}
+	y := min(max(int(math.Floor((90-lat)/180*float64(h))), 0), h-1)
+	return ct.mapColors[ct.mapImg.ColorIndexAt(b.Min.X+x, b.Min.Y+y)]
 }

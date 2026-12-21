@@ -159,7 +159,27 @@ import (
 // rule still finds a half) and the catalog's Isp pair, so there is no transform
 // and no migrate function; the bump makes a v24 binary refuse a v25 envelope
 // instead of dropping a stage's recovery.
-const SchemaVersion = 25
+//
+// Schema 26 (ADR 0074 decision 8): a docked part's mate (which port of which
+// part it hangs on), the ends of it whose seam was made by docking in flight,
+// the t card's port choice and the vessel's port aim. All additive and omitempty:
+// a v25 save reads every composite as the legacy chain with no marks (the
+// CraftID rule still decides what `space` may part), the t card on auto. No
+// transform for those; the bump makes a v25 binary refuse the file instead of
+// silently flattening a station's side visitors to a chain. One transform:
+// migrateV25PayloadToV26 gives a Gateway already in a save HALO's new ports.
+//
+// Schema 27 (ADR 0079, typed points): Site.kind gains 4, SiteFix, a typed
+// lat/lon with no LZs. No transform (a v26 save has no kind 4); the bump makes
+// a v26 binary refuse the file instead of reading a point as a landing base.
+//
+// Schema 28 (#1169, comsat spacing): end_period_sec on a node and on a running
+// burn, the orbital period that ends it, and Craft.deployed_by, the carrier that
+// released the vessel with Y. All additive and omitempty: a v27 save has burns
+// that end on their dv and comsats with no carrier on record, so there is no
+// transform; the bump makes a v27 binary refuse the file instead of flying a
+// spacing burn by its estimate.
+const SchemaVersion = 28
 
 // LandingWire is spacecraft.LandingAutopilot on the wire (schema v22). Only
 // state that cannot be re-derived is saved: the brake's pitch-up, track plane
@@ -280,6 +300,14 @@ type Target struct {
 	GhostOwner string `json:"ghost_owner,omitempty"`
 	SiteID     uint64 `json:"site_id,omitempty"` // schema v21 (ADR 0066)
 	LZ         int    `json:"lz,omitempty"`      // schema v24 (ADR 0068): 0 = auto
+	Port       string `json:"port,omitempty"`    // schema v26 (ADR 0074): the t card's port, "" = auto
+}
+
+// MateWire is spacecraft.DockMate on the wire (schema v26).
+type MateWire struct {
+	End     string `json:"end"`
+	Host    int    `json:"host"`
+	HostEnd string `json:"host_end"`
 }
 
 // LZClaimWire is spacecraft.LZClaim on the wire (schema v24).
@@ -362,6 +390,9 @@ type Craft struct {
 	// NewestSeam (schema v20, ADR 0063 §4): where the block docked last begins.
 	// Absent decodes to 0, which reads as the last component.
 	NewestSeam int `json:"newest_seam,omitempty"`
+	// PortAim (schema v26, ADR 0074 decision 5): the port of this vessel the
+	// active target aims at, so a reload keeps the aim the t card showed.
+	PortAim string `json:"port_aim,omitempty"`
 	// v0.8.1+ — per-craft burn state. Pre-v5 saves had Nodes /
 	// ActiveBurn / etc. on the Payload (one shared list); the
 	// migration on load splits the singular into the active craft's
@@ -441,6 +472,7 @@ type Craft struct {
 
 	BatchID                   uint64       `json:"batch_id,omitempty"`
 	BatchLead                 bool         `json:"batch_lead,omitempty"`
+	DeployedBy                uint64       `json:"deployed_by,omitempty"` // schema v28 (#1169): the carrier that released it with Y
 	BatchClampExemptUntilNano int64        `json:"batch_clamp_exempt_until_unix_nano,omitempty"`
 	Raise                     *RaiseWire   `json:"raise,omitempty"`
 	Landing                   *LandingWire `json:"landing,omitempty"`  // schema v22 (ADR 0067)
@@ -668,6 +700,9 @@ type Node struct {
 	V11MeetingArrivalSec float64 `json:"meeting_arrival_sec,omitempty"`
 	V11MeetingPlaceLabel string  `json:"meeting_place_label,omitempty"`
 	V11MeetingLaps       int     `json:"meeting_laps,omitempty"`
+	// EndPeriodSec (schema v28, #1169): the orbital period, in seconds, that
+	// ends this burn; absent = it ends on dv.
+	EndPeriodSec float64 `json:"end_period_sec,omitempty"`
 }
 
 // DockedComponent mirrors spacecraft.DockedComponent. v0.8.3+.
@@ -712,6 +747,10 @@ type DockedComponent struct {
 	// before the latch. A pointer so an absent key (an older save) stays nil,
 	// which the undock reads as Inertial, never as Prograde (0).
 	AttitudeMode *int `json:"attitude_mode,omitempty"`
+	// Mate / DockedEnds (schema v26, ADR 0074 decision 8): where the part hangs
+	// in the stack and which of its ends were docked in flight.
+	Mate       *MateWire `json:"mate,omitempty"`
+	DockedEnds []string  `json:"docked_ends,omitempty"`
 }
 
 // ActiveBurn mirrors sim.ActiveBurn. Throttle (v0.7.6+, schema v4)
@@ -757,6 +796,8 @@ type ActiveBurn struct {
 	// 1" — a guess, not a migration hazard; nothing downstream trusts
 	// this index for anything but display text.
 	NodeIndex int `json:"node_index,omitempty"`
+	// EndPeriodSec (schema v28) mirrors the Node field onto a running burn.
+	EndPeriodSec float64 `json:"end_period_sec,omitempty"`
 }
 
 // Errors returned by Load.
@@ -914,6 +955,11 @@ func Load(path string) (*sim.World, error) {
 	if f.Version < 23 {
 		migrateV22PayloadToV23(&f.Payload)
 	}
+	// schema v26 (ADR 0074): a Gateway saved before HALO's three new ports
+	// gets them.
+	if f.Version < 26 {
+		migrateV25PayloadToV26(&f.Payload)
+	}
 	// Identity bumps (v10, v11, v14, v16, v17) have no transform: absent keys
 	// decode to the truth, and TestIdentityBumpsLoadUnchanged pins that.
 	w, err := worldFromPayload(f.Payload, systems)
@@ -1002,12 +1048,8 @@ func worldFromPayload(p Payload, systems []bodies.System) (*sim.World, error) {
 	simT := time.Unix(0, p.SimTimeNano).UTC()
 	clock := &sim.Clock{
 		SimTime: simT,
-		// v0.8.5.7+: RotationTime drives planet-rotation animation
-		// (capped at RotationCapWarp). Old saves don't carry it;
-		// initialise to SimTime so the rotation phase looks right
-		// at load time. The cap-induced lag is forgotten on save /
-		// reload, which is fine — rotation is an aesthetic, not
-		// authoritative state.
+		// RotationTime is the drawn spin's clock; it always equals
+		// SimTime, so it is not saved.
 		RotationTime: simT,
 		WarpIdx:      warpIdx,
 		Paused:       p.Paused,

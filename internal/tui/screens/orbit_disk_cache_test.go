@@ -2,6 +2,7 @@ package screens
 
 import (
 	"math"
+	"strconv"
 	"testing"
 	"time"
 
@@ -128,6 +129,7 @@ func TestTexturedDiskRasterBustsOnChange(t *testing.T) {
 		{"screen-up rotated (camera move)", 20, 10, 20, 1, 0, baseLight},
 		{"light direction changed", 20, 10, 20, 0, 1, &render.SolarLight{SubSolarLatDeg: 40, SubSolarLonDeg: 40, EclipseFactor: 1}},
 		{"eclipse factor changed", 20, 10, 20, 0, 1, &render.SolarLight{SubSolarLatDeg: 5, SubSolarLonDeg: 15, EclipseFactor: 0.3}},
+		{"night floor changed (look flip)", 20, 10, 20, 0, 1, &render.SolarLight{SubSolarLatDeg: 5, SubSolarLonDeg: 15, EclipseFactor: 1, NightFloor: render.NightFloorSolid}},
 		{"light removed", 20, 10, 20, 0, 1, nil},
 	}
 
@@ -199,6 +201,54 @@ func TestOrbitRenderDiskCacheHitsAcrossIdleFrames(t *testing.T) {
 	}
 	if v.diskRasterCacheHits == 0 {
 		t.Error("idle re-render recorded no cache hits")
+	}
+}
+
+// TestOrbitRenderNightFloorFollowsLook: flipping the look must re-raster the
+// disc (stale dots colours would otherwise serve under a solid look) and the
+// solid night pixels must be darker than dots'. Colours are "#RRGGBB" strings,
+// so no lipgloss profile is involved.
+func TestOrbitRenderNightFloorFollowsLook(t *testing.T) {
+	v := NewOrbitView(plainTheme())
+	v.Resize(120, 40)
+	w, err := sim.NewWorld()
+	if err != nil {
+		t.Fatalf("NewWorld: %v", err)
+	}
+	darkest := func() int {
+		min := 1 << 30
+		for _, e := range v.diskRasterCache {
+			for _, c := range e.grid {
+				if len(c) != 7 {
+					continue
+				}
+				sum := 0
+				for _, h := range []string{string(c[1:3]), string(c[3:5]), string(c[5:7])} {
+					n, _ := strconv.ParseInt(h, 16, 32)
+					sum += int(n)
+				}
+				// Ignore black (limb/space) so only lit-or-night texture counts.
+				if sum > 0 && sum < min {
+					min = sum
+				}
+			}
+		}
+		return min
+	}
+	v.SetSettings(settings.Settings{LookName: string(settings.LookDots)})
+	v.Render(w, 0, 120, 40)
+	if v.diskRasterCacheComputes == 0 {
+		t.Fatal("no textured body rastered at default zoom; test would prove nothing")
+	}
+	dotsMin := darkest()
+	before := v.diskRasterCacheComputes
+	v.SetSettings(settings.Settings{LookName: string(settings.LookSolidFine)})
+	v.Render(w, 0, 120, 40)
+	if v.diskRasterCacheComputes == before {
+		t.Fatal("look flip served the dots raster (cache did not re-key)")
+	}
+	if solidMin := darkest(); solidMin >= dotsMin {
+		t.Errorf("darkest disc pixel: solid %d, dots %d; want solid darker", solidMin, dotsMin)
 	}
 }
 
@@ -378,6 +428,26 @@ func TestLinkedNowOverlay(t *testing.T) {
 	}
 	v.SetDeclutter(false)
 
+	// No target and no rung: the tint falls back to the body your vessel is
+	// at, and the COVERAGE notice stays down.
+	nw := linkedWorld(t, axes[4])
+	coverageRung(t, nw).Status = missions.Passed
+	if _, _, _, _, _, _, ok := coverageSource(nw); ok {
+		t.Fatal("fixture still has a coverage source")
+	}
+	nv := NewOrbitView(plainTheme())
+	nv.Resize(140, 40)
+	frame(nv, nw)
+	if len(tintedCells(nv)) == 0 {
+		t.Error("no target and no rung: no tint on the body your vessel is at")
+	}
+	// ...unless that body has a ground station: linked everywhere, so no tint.
+	nw.GroundStations = []sim.GroundStationPreset{{BodyID: "earth"}}
+	frame(nv, nw)
+	if n := len(tintedCells(nv)); n != 0 {
+		t.Errorf("fallback onto a body with a ground station tinted %d cells", n)
+	}
+
 	// Cache: an identical frame hits; a source moving 0.01 deg stays a hit, 0.1 deg recomputes,
 	// and each result equals a fresh view's.
 	truth := func() map[[2]int]bool {
@@ -445,5 +515,88 @@ func TestLinkedNowOverlay(t *testing.T) {
 	fv.canvas.SetScale(1e-6)
 	if want := draw(fv, 3e6); !same(moved, want) || len(want) == 0 {
 		t.Errorf("after the disk moved on screen, the cached tint (%d cells) differs from the cache-dropped truth (%d)", len(moved), len(want))
+	}
+}
+
+// ADR 0078 decision 5: the lap tint. Three levels draw only on the row's
+// "over a lap" step; the row off or on "now" draws none of them; the two tints
+// never draw together; a new result recomputes, an identical frame does not.
+func TestLapTint(t *testing.T) {
+	w := linkedWorld(t, orbital.Vec3{X: 1})
+	if w.CoverageLapKey("earth") == "" {
+		t.Fatal("test world has no relay at Earth")
+	}
+	res := &sim.CoverageLap{BodyID: "earth"}
+	for r := range res.Level {
+		for k := range res.Level[r] {
+			res.Level[r][k] = uint8((k / 4) % 3) // bands of longitude, whichever side faces the camera
+		}
+	}
+	count := func(v *OrbitView) [3]int {
+		var n [3]int
+		for i, f := range lapTintFactors {
+			tint := render.Shade(render.ColorTarget, f)
+			for col := 0; col < 300; col++ {
+				for row := 0; row < 100; row++ {
+					if v.canvas.CellBackground(col, row) == tint {
+						n[i]++
+					}
+				}
+			}
+		}
+		return n
+	}
+	frame := func(v *OrbitView, lap, now bool) [3]int {
+		s := v.settings
+		s.CoverageLap = lap
+		s.SetChip(settings.ChipCoverageNow, now)
+		v.SetSettings(s)
+		v.Render(w, 0, 140, 40)
+		return count(v)
+	}
+	v := NewOrbitView(plainTheme())
+	v.Resize(140, 40)
+	v.LapCov = map[string]*sim.CoverageLap{"earth": res}
+
+	if got := frame(v, false, true); got[0] != 0 || got[1] != 0 {
+		t.Errorf("now step drew lap levels: %v", got)
+	}
+	if got := frame(v, false, false); got[0] != 0 || got[1] != 0 {
+		t.Errorf("off step drew lap levels: %v", got)
+	}
+	got := frame(v, true, false)
+	if got[0] == 0 || got[1] == 0 || got[2] == 0 {
+		t.Errorf("lap step drew %v cells of never/part/always, want all three", got)
+	}
+	if v.lapTintComputes != 1 {
+		t.Fatalf("computes %d after one lap frame, want 1", v.lapTintComputes)
+	}
+	frame(v, true, false)
+	if v.lapTintComputes != 1 {
+		t.Errorf("identical frame recomputed the tint (%d)", v.lapTintComputes)
+	}
+	v.LapCov["earth"] = &sim.CoverageLap{BodyID: "earth", Key: "new", Level: res.Level}
+	frame(v, true, false)
+	if v.lapTintComputes != 2 {
+		t.Errorf("new result: computes %d, want 2", v.lapTintComputes)
+	}
+	// Never both: a stale chip left on beside the lap step draws no now-tint.
+	s := v.settings
+	s.SetChip(settings.ChipCoverageNow, true)
+	v.SetSettings(s)
+	if v.linkedNowWanted(w, "earth") {
+		t.Error("now-tint wanted while the row is on the lap step")
+	}
+	// No target and no rung: the lap tint falls back to your vessel's body.
+	coverageRung(t, w).Status = missions.Passed
+	if !v.lapTintWanted(w, "earth") {
+		t.Error("no target and no rung: lap tint not wanted on the body your vessel is at")
+	}
+	// A body that lost its relays tints nothing though a result is cached.
+	for _, c := range w.Crafts {
+		c.Controllable = false
+	}
+	if got := frame(v, true, false); got[0] != 0 || got[1] != 0 {
+		t.Errorf("no relay left but the lap tint drew %v", got)
 	}
 }

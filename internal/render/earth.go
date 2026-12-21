@@ -1,6 +1,9 @@
 package render
 
 import (
+	"math"
+	"time"
+
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/jasonfen/terminal-space-program/internal/bodies"
@@ -115,36 +118,113 @@ func TextureFor(b bodies.CelestialBody, pxRadius int, subLatDeg, subLonDeg, scre
 	if pxRadius < BodyTextureMinRadius {
 		return nil
 	}
-	base := bodyTextureBase(b, subLatDeg, subLonDeg, screenUpX, screenUpY)
+	ct := compileBodyTexture(b)
+	if ct == nil {
+		return nil
+	}
 	// Stars are the light source — exempt from day/night shading. The
 	// hardcoded "sun" stays; a data-driven body declaring a star kind
 	// (ADR 0024 PR3, e.g. Lumen) is exempt the same way.
 	isStar := b.ID == "sun" || (b.Texture != nil && b.Texture.Star != nil)
-	if base == nil || isStar || light == nil {
-		return base
+	if isStar || light == nil {
+		return func(dx, dy, r int) lipgloss.Color {
+			return ct.colorAt(dx, dy, r, subLatDeg, subLonDeg, screenUpX, screenUpY)
+		}
+	}
+	// One projection a pixel serves the surface colour and the light (#1118).
+	proj := newPixelProj(subLatDeg, subLonDeg, screenUpX, screenUpY)
+	sun := light.sun()
+	var last lipgloss.Color
+	pat := newGroundPattern(ct, b.RadiusMeters(), light)
+	if pat != nil {
+		pat.fade = true // the map hides clouds close in
+	}
+	if pat != nil && pat.adds(b.RadiusMeters()/float64(pxRadius)) {
+		mPerDot := b.RadiusMeters() / float64(pxRadius)
+		var bl *blocks
+		return func(dx, dy, r int) lipgloss.Color {
+			if r < 1 {
+				r = 1
+			}
+			x, y, z := proj.bodyVec(float64(dx), float64(dy), r)
+			lat, lon, ok := bodyVecToLatLon(x, y, z)
+			c := ct.surfaceAt(lat, lon, ok, dx, dy, r)
+			class := pat.classOf(c)
+			if class < 0 {
+				last = shadeReuse(c, sun.factor(lat, lon, ok), last)
+				return last
+			}
+			if bl == nil {
+				bl = new(blocks)
+			}
+			d := bl.get(dx>>1, dy>>1, func() detail {
+				x, y, z := proj.bodyVec(float64(dx&^1), float64(dy&^1), r)
+				lat, lon, ok := bodyVecToLatLon(x, y, z)
+				return pat.sample(x, y, z, lat, lon, mPerDot, sun.factor(lat, lon, ok))
+			})
+			return pat.tone(c, class, d)
+		}
 	}
 	return func(dx, dy, r int) lipgloss.Color {
-		return Shade(base(dx, dy, r), light.FactorAt(dx, dy, r, subLatDeg, subLonDeg, screenUpX, screenUpY))
+		lat, lon, ok := proj.latLon(dx, dy, r)
+		last = shadeReuse(ct.surfaceAt(lat, lon, ok, dx, dy, r), sun.factor(lat, lon, ok), last)
+		return last
 	}
 }
 
-// bodyTextureBase returns the unlit per-pixel surface shader for a
-// body, or nil if the body has no texture. Split out of TextureFor so
-// the v0.9.6 lighting wrapper has a single base closure to darken.
+// SurfaceShader colours body b's ground by place, for a camera that is not
+// looking at a disk: n is the unit vector in the world frame from the body's
+// middle to the point. The same surface and light as DiskShader, without the
+// haze on the disk's edge. mPerDot is how much ground the dot covers, for the
+// ground pattern's finest wave.
+func SurfaceShader(b bodies.CelestialBody, simTime time.Time, light *SolarLight) func(n Vec3, mPerDot float64) lipgloss.Color {
+	ct := compileBodyTexture(b)
+	if light == nil || ct != nil && ct.star != nil {
+		return func(Vec3, float64) lipgloss.Color { return ColorFor(b) }
+	}
+	pat := newGroundPattern(ct, b.RadiusMeters(), light)
+	ax, ay, az := BodyAxesWorld(b, simTime)
+	lat, lon := light.SubSolarLatDeg*math.Pi/180, light.SubSolarLonDeg*math.Pi/180
+	toSun := add(add(scale(ax, math.Cos(lat)*math.Cos(lon)), scale(ay, math.Cos(lat)*math.Sin(lon))), scale(az, math.Sin(lat)))
+	sun := light.sun()
+	base := ColorFor(b)
+	var last lipgloss.Color
+	return func(n Vec3, mPerDot float64) lipgloss.Color {
+		c, lit := base, sun.at(dot(n, toSun))
+		if ct != nil {
+			x, y, z := dot(n, ax), dot(n, ay), dot(n, az)
+			lat, lon, ok := bodyVecToLatLon(x, y, z)
+			c = ct.surfaceAt(lat, lon, ok, 0, 0, 1)
+			if pat != nil {
+				if p, ok := pat.color(c, x, y, z, lat, lon, mPerDot, lit); ok {
+					return p
+				}
+			}
+		}
+		last = shadeReuse(c, lit, last)
+		return last
+	}
+}
+
+// compileBodyTexture is the body's surface data ready to shade, nil when it
+// has none.
 //
 // ADR 0024: textures are fully data-driven. A body carrying a Texture
 // spec (every textured body in the embedded catalog, plus user
 // overlays) is rendered by the generic engine; bodies with no spec
 // render as a flat solid disk. The pre-0024 hardcoded `switch b.ID`
 // dispatch to per-body Go shaders was retired in PR4.
-func bodyTextureBase(b bodies.CelestialBody, subLatDeg, subLonDeg, screenUpX, screenUpY float64) BodyTexture {
+func compileBodyTexture(b bodies.CelestialBody) *compiledTexture {
 	if b.Texture == nil {
 		return nil
 	}
 	ct := compileTexture(b.Texture, b.Color)
-	return func(dx, dy, r int) lipgloss.Color {
-		return ct.colorAt(dx, dy, r, subLatDeg, subLonDeg, screenUpX, screenUpY)
+	if !ct.hasLimbTint && b.Atmosphere != nil {
+		// A body with air and no limbTint of its own (a user overlay) still
+		// shows its air: the haze colour, on the same outer ring (#1077).
+		ct.limbTint, ct.hasLimbTint = AtmosphereHazeColor(b), true
 	}
+	return ct
 }
 
 // BodyHasTexture reports whether TextureFor would return non-nil.
@@ -180,7 +260,20 @@ func DiskShader(b bodies.CelestialBody, pxRadius int, subLatDeg, subLonDeg, scre
 		return nil
 	}
 	base := ColorFor(b)
+	haze := AtmosphereHazeColor(b)
+	if b.Texture != nil && b.Texture.LimbTint != "" && b.Atmosphere != nil {
+		haze = lipgloss.Color(b.Texture.LimbTint)
+	}
+	proj := newPixelProj(subLatDeg, subLonDeg, screenUpX, screenUpY)
+	sun := light.sun()
+	var last lipgloss.Color
 	return func(dx, dy, r int) lipgloss.Color {
-		return Shade(base, light.FactorAt(dx, dy, r, subLatDeg, subLonDeg, screenUpX, screenUpY))
+		c := base
+		// A small disk with air keeps its haze on the edge (#1077).
+		if haze != "" && inLimbRing(dx, dy, r) {
+			c = haze
+		}
+		last = shadeReuse(c, sun.factor(proj.latLon(dx, dy, r)), last)
+		return last
 	}
 }

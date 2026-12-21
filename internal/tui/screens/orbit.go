@@ -85,6 +85,11 @@ type OrbitView struct {
 	// contextChanged guard in Render.
 	baseScale float64
 	userZoom  float64
+	// hulls draws the turned hulls (ADR 0080).
+	hulls hullPainter
+	// openScale, when set, is the scale (pixels per metre) the next
+	// Framing Event opens at instead of its fit; used once (OpenAtScale).
+	openScale float64
 
 	// zoomMemory persists the manual zoom multiplier the player last set
 	// at each focus target visited this session (ADR 0042). Keyed by
@@ -113,6 +118,13 @@ type OrbitView struct {
 	// stashed here on the way in and put back on the way out.
 	mapPanOffset orbital.Vec3
 	mapPanSaved  bool
+
+	// The chase view's direction of travel: the bearing (radians from north) it
+	// last looked along for chaseCraft, and whether that came from real travel.
+	// See chaseHeading.
+	chaseCraft     *spacecraft.Spacecraft
+	chaseBearing   float64
+	chaseTravelled bool
 
 	// proxOwnSpriteShown / proxTargetSpriteShown latch the Proximity
 	// View glyph→hull-sprite transition (issue #348 §1) per vessel, so
@@ -288,6 +300,9 @@ type OrbitView struct {
 	soiPassCache         soiPassRenderCache
 	soiPassCacheComputes int
 
+	// blinkNow overrides the wall clock behind the vessel blink (tests).
+	blinkNow func() time.Time
+
 	// descentStopCache / descentStopCacheComputes: the predict-on-change
 	// cache for the descent corridor's integrated stop-burn forecast and
 	// "burn at" search (issue #377), following the same discipline as
@@ -338,17 +353,29 @@ type OrbitView struct {
 	// real re-raster. diskRasterCacheHits / …Computes are test hooks.
 	// See orbit_disk_cache.go.
 	diskRasterCache         map[string]*diskRasterEntry
+	// navDisk memoizes the navball's ball (see cachedNavballPanelDisk).
+	navDisk         navballDiskMemo
+	navDiskComputes int
 	diskRasterCacheHits     int
 	diskRasterCacheComputes int
 	// linkedCache is the linked-now overlay's cell list per body (see
 	// orbit_disk_cache.go); …Hits / …Computes are test hooks.
 	linkedCache         map[string]*linkedEntry
+	// LapCov holds the whole-body lap results by body id (ADR 0078 decision
+	// 5); the App owns and fills it. lapTint caches the tint's cells.
+	LapCov              map[string]*sim.CoverageLap
+	lapTint             map[string]*lapTintEntry
+	lapTintComputes     int
 	linkedCacheHits     int
 	linkedCacheComputes int
 
 	// smallBodies lists the bodies drawn this frame at smallBodyMaxR dots or
 	// less, refilled every Render, so markers can step off them (GM Q2).
 	smallBodies []smallBodyDisk
+	// impactMarks are this frame's ⊗ (ADR 0078 decision 3), noted by the
+	// path draw sites and stamped last, so a node ◇/◆ or ✕ that lands in the
+	// same cell does not hide where the path ends.
+	impactMarks []impactMark
 
 	// rendezvousPicker holds the Rendezvous Planner picker's UI navigation state
 	// (ADR 0045 S6, #399): a walkable chip on the orbit map, not a
@@ -359,6 +386,8 @@ type OrbitView struct {
 	// struct is pure navigation, never touches World itself. See
 	// orbit_rendezvous_picker.go.
 	rendezvousPicker rendezvousPickerState
+	// spacingPicker is L's comsat spacing list (#1169), kept the same way.
+	spacingPicker spacingPickerState
 }
 
 // navballSubObserverDeadbandDeg is the great-circle angle the nose
@@ -502,6 +531,63 @@ func (v *OrbitView) SetSettings(s settings.Settings) {
 	v.canvas.SetLook(canvasLook(s))
 }
 
+// crossArmMasks are the pixels of your vessel's cross arms for a vessel on
+// canvas pixel (px, py): two pixels each, as thin as an orbit line. The side
+// arms run along the vessel's own pixel row and the up and down arms along its
+// own column, so they lie on the orbit line through it. Masks use the braille
+// bit layout (left column rows 0-3: 1, 2, 4, 0x40; right column 8, 0x10, 0x20, 0x80).
+func crossArmMasks(px, py int) (across, above, below uint8) {
+	bit := [2][4]uint8{{0x01, 0x02, 0x04, 0x40}, {0x08, 0x10, 0x20, 0x80}}
+	col, row := px%2, py%4
+	return bit[0][row] | bit[1][row], bit[col][2] | bit[col][3], bit[col][0] | bit[col][1]
+}
+
+// crossArmGlyph draws an arm the way the look draws your orbit line: braille
+// dots, or the solid look's block for the same pixels.
+func crossArmGlyph(look widgets.Look, mask uint8) rune {
+	if block := widgets.SolidBlock(look); block != nil {
+		r, _, _ := block(mask, "", "")
+		return r
+	}
+	return 0x2800 + rune(mask)
+}
+
+// vesselBlinkMs is how long the player's own vessel mark holds your orbit's
+// yellow, then pink, on the wall clock (so warp and pause do not change it).
+const vesselBlinkMs = 1000
+
+// SetBlinkClock replaces the wall clock behind the vessel blink; tests pass a
+// fixed one so the arrow holds a known colour.
+func (v *OrbitView) SetBlinkClock(now func() time.Time) { v.blinkNow = now }
+
+// blinkVesselColor is the vessel mark's colour this instant: your orbit
+// line's yellow for a second, then pink for a second (Jason, 2026-12-14), whatever
+// colour the vessel carries. On the yellow half the cross shape, not the colour,
+// sets it apart from its own orbit line.
+func (v *OrbitView) blinkVesselColor() lipgloss.Color {
+	if !v.blinkSecondHalf() {
+		return render.ColorCurrentOrbit
+	}
+	return vesselBlinkPink
+}
+
+// blinkSecondHalf is true in the odd 1 s slices of the wall clock, the
+// pink half of the vessel blink. The navball's locked marker blinks on the
+// same clock: the rung segment shows in this half, the marker in the other.
+func (v *OrbitView) blinkSecondHalf() bool {
+	now := time.Now
+	if v.blinkNow != nil {
+		now = v.blinkNow
+	}
+	return now().UnixMilli()/vesselBlinkMs%2 != 0
+}
+
+// vesselBlinkPink is the pink half of the blink (Jason, 2026-12-14). A light
+// pink-magenta: it keeps 3:1 on every Landing View sky
+// (TestLandingSkyKeepsTheMarksAtThreeToOne; hot magenta fell to 1.6:1), and
+// its nearest map colour is the fourth player pink at dE 16.
+const vesselBlinkPink = lipgloss.Color("#FFA6FF")
+
 // canvasLook is the canvas Look a player's setting asks for.
 func canvasLook(s settings.Settings) widgets.Look {
 	switch s.LookMode() {
@@ -554,6 +640,11 @@ func (v *OrbitView) Resize(totalCols, totalRows int) {
 // restored rather than reset the next time the player returns to this
 // focus target. Clamped to a wide but finite range so a held key can't
 // drive the scale to a degenerate value.
+// OpenAtScale makes the next Framing Event open at pxPerMeter rather than
+// its fit, once, and remembers it as that focus's zoom (a new game's first
+// view).
+func (v *OrbitView) OpenAtScale(pxPerMeter float64) { v.openScale = pxPerMeter }
+
 func (v *OrbitView) ZoomIn()  { v.setUserZoom(v.userZoom * 1.25) }
 func (v *OrbitView) ZoomOut() { v.setUserZoom(v.userZoom / 1.25) }
 
@@ -581,6 +672,7 @@ type zoomMemoryKey struct {
 	focus     sim.Focus  // the remembered slot on the map
 	target    sim.Target // the remembered slot in Proximity View
 	proximity bool
+	chase     bool // the chase view's slot: target is the vessel it follows
 }
 
 // mapZoomSlot / proximityZoomSlot name the Zoom Memory slot each view
@@ -605,10 +697,21 @@ func (v *OrbitView) zoomMemoryFor(slot zoomMemoryKey) float64 {
 	return 1
 }
 
+// vesselClosestMPerDot is the map's closest zoom on a vessel, in metres a dot,
+// wherever its orbit put the opening fit (ADR 0080).
+const vesselClosestMPerDot = 0.15
+
 func (v *OrbitView) setUserZoom(z float64) {
 	// maxZoom 1e5 puts every rocky body at or under 21.5 m a cell (the LZ
 	// circle threshold, sim.LZCirclesOnMap): Earth is 106 m a cell at 1e4.
-	const minZoom, maxZoom = 1e-4, 1e5
+	const minZoom = 1e-4
+	maxZoom := 1e5
+	if !v.zoomSlot.proximity && !v.zoomSlot.chase && v.zoomSlot.focus.Kind == sim.FocusCraft && v.baseScale > 0 {
+		maxZoom = 1 / (vesselClosestMPerDot * v.baseScale)
+	}
+	if v.zoomSlot.chase {
+		maxZoom = 1 / (chaseClosestMPerDot * v.baseScale)
+	}
 	if z < minZoom {
 		z = minZoom
 	}
@@ -718,7 +821,7 @@ func (v *OrbitView) IsHudClick(col int) bool {
 // orbital.TimeToTrueAnomaly. ok=false for hyperbolic / no-craft
 // states or when no sample lands on-canvas.
 func (v *OrbitView) ProjectToOrbit(w *sim.World, screenCol, screenRow int) (time.Duration, bool) {
-	if w.ActiveCraft() == nil {
+	if w.ActiveCraft() == nil || w.ViewMode == sim.ViewChase { // the chase view is no map to pick a point on
 		return 0, false
 	}
 	mu := w.ActiveCraft().Primary.GravitationalParameter()
@@ -770,6 +873,9 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 	// (navball / chips / title bar) in renderProximity.
 	if w.ViewMode == sim.ViewProximity {
 		return v.renderProximity(w, totalCols, totalRows)
+	}
+	if w.ViewMode == sim.ViewChase {
+		return v.renderChase(w, totalCols, totalRows)
 	}
 	sys := w.System()
 
@@ -849,7 +955,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 			// exactly as it was left, so the parked pan is restored rather
 			// than cleared. Consumed on use — a later genuine refocus
 			// clears the pan normally.
-			if arrivingFrom == sim.ViewProximity && v.mapPanSaved {
+			if isScene(arrivingFrom) && v.mapPanSaved {
 				v.panOffset = v.mapPanOffset
 				v.mapPanSaved = false
 			}
@@ -859,6 +965,10 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 			// highlight across it would leave a flare on something the
 			// player is no longer looking for.
 			v.InspectClear()
+		}
+		if v.openScale > 0 {
+			v.setUserZoom(v.openScale / v.baseScale)
+			v.openScale = 0
 		}
 		// A Framing Event mid-burn re-frames once, then re-freezes: drop
 		// the frozen-center snapshot so the burn guard below re-captures
@@ -871,6 +981,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 	// frame, so it is emptied here and refilled by the draw sites below.
 	v.resetInspectables()
 	v.smallBodies = v.smallBodies[:0]
+	v.impactMarks = v.impactMarks[:0]
 	v.canvas.SetBasis(viewBasis(w))
 	center := w.FocusPosition()
 	// Burn-frozen camera: hold the center steady while a burn is live so
@@ -878,7 +989,20 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 	// active craft — after end-flight clears the last vessel the orbit
 	// view still renders (a vessel-less system/home-body view), and
 	// FocusPosition() already falls through to a body/system center.
-	if c := w.ActiveCraft(); c != nil && c.ActiveBurn != nil {
+	// Not once the hull is drawn: at that zoom a held center loses the vessel
+	// in a second, so the camera rides along and centers the hull's middle.
+	hullCentred := false
+	if w.Focus.Kind == sim.FocusCraft && w.CraftVisibleHere() {
+		c := w.ActiveCraft()
+		if h, ok := turnedHullAt(c, v.baseScale*v.userZoom, 1); ok {
+			if ax, side, _, ok := hullAxes(c); ok {
+				hullCentred = true
+				m := h.middle()
+				center = center.Add(ax.Scale(m.X)).Add(side.Scale(m.Y))
+			}
+		}
+	}
+	if c := w.ActiveCraft(); c != nil && c.ActiveBurn != nil && !hullCentred {
 		if v.burnFrozenCenter == nil {
 			snapshot := center
 			v.burnFrozenCenter = &snapshot
@@ -936,16 +1060,6 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 	// See BodyPixelRadius for the size-tier logic.
 	canvasReach := v.canvas.Cols()*2 + v.canvas.Rows()*4
 	scale := v.canvas.Scale()
-	// v0.9.6: the system's star radius, hoisted once for the
-	// per-body eclipse-cone test below. sol.json puts the star at
-	// Bodies[0]; fall back to a BodyType scan for non-Sol systems.
-	var sunR float64
-	for i := range sys.Bodies {
-		if sys.Bodies[i].BodyType == "Star" {
-			sunR = sys.Bodies[i].RadiusMeters()
-			break
-		}
-	}
 	for i := range sys.Bodies {
 		b := sys.Bodies[i]
 		pos := w.BodyPosition(b)
@@ -975,92 +1089,18 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		// v0.8.5.7+: compute view-aware sub-observer point per body
 		// per frame. Camera direction comes from the canvas's
 		// current ViewMode; body axis tilt + sim-time rotation
-		// drive the (lat, lon) at the visible center. For tidally-
-		// locked bodies we also pass the body→parent direction so
-		// the prime meridian (lon=0) tracks the parent — keeps
-		// Luna's near side facing Earth as it orbits, instead of
-		// being fixed in inertial frame.
-		primMer := render.Vec3{}
-		camDir := v.cameraDirForView(w.ViewMode)
-		if b.TidallyLocked {
-			if parent := sys.ParentOf(b); parent != nil && parent.ID != b.ID {
-				parentPos := w.BodyPosition(*parent)
-				rel := parentPos.Sub(pos)
-				primMer = render.Vec3{X: rel.X, Y: rel.Y, Z: rel.Z}
-				// Tidally-locked bodies always show their
-				// parent-facing side regardless of the canvas view
-				// mode — the player's mental model is "Luna always
-				// shows its near-side", and the iconic mare pattern
-				// matters more than geometric consistency with the
-				// canvas's projection. Free bodies still pick up
-				// the canvas view direction as expected.
-				camDir = primMer
-			}
-		}
-		subLat, subLon := render.SubObserverPointDeg(b, w.Clock.RotationTime, camDir, primMer)
+		// drive the (lat, lon) at the visible center. Screen-up is
+		// body-north projected into the canvas basis (ADR 0003), the
+		// same for locked bodies (ADR 0079).
+		subLat, subLon, upX, upY := v.bodyFace(w, &sys, b, pos)
 		// v0.9.6: day/night terminator + eclipse dimming. The Sun is
 		// the light source (exempt). The sub-solar point reuses the
-		// exact projection path as the camera one — same primMer,
+		// exact projection path as the camera one — same model lon 0,
 		// same epoch offset — so the (lon − ssLon) difference in
 		// SolarLight.FactorAt stays frame-consistent. Sun sits at the
 		// inertial origin, so body→Sun is simply −pos;
 		// SubObserverPointDeg re-normalizes internally.
-		var light *render.SolarLight
-		if b.BodyType != "Star" {
-			sunDir := render.Vec3{X: -pos.X, Y: -pos.Y, Z: -pos.Z}
-			if sunDir.X != 0 || sunDir.Y != 0 || sunDir.Z != 0 {
-				ssLat, ssLon := render.SubObserverPointDeg(b, w.Clock.RotationTime, sunDir, primMer)
-				light = &render.SolarLight{SubSolarLatDeg: ssLat, SubSolarLonDeg: ssLon, EclipseFactor: 1.0}
-				// Phase B: a body inside its parent's umbra/penumbra
-				// (lunar-eclipse geometry) dims globally on top of
-				// the per-pixel terminator.
-				if parent := sys.ParentOf(b); parent != nil && parent.ID != b.ID {
-					pPos := w.BodyPosition(*parent)
-					light.EclipseFactor = render.EclipseFactor(
-						render.Vec3{X: pos.X, Y: pos.Y, Z: pos.Z},
-						render.Vec3{X: pPos.X, Y: pPos.Y, Z: pPos.Z},
-						b.RadiusMeters(), parent.RadiusMeters(), sunR)
-				}
-			}
-		}
-		// v0.11.2+ (ADR 0003): screen-up is the canvas-frame direction
-		// onto which body-local-north at the sub-observer projects.
-		// For free bodies it is the component of BodyRotationAxisWorld
-		// perpendicular to camDir, normalised, then expressed in the
-		// canvas (X, Y) basis. Tidally-locked bodies use the simplified
-		// (0, 1) — their texture orientation is already a fudge for
-		// near-side facing, and a small additional rotation from their
-		// (typically small) axial tilt isn't worth the extra geometry.
-		// Pole-on cases (n nearly parallel to camDir) collapse to
-		// (0, 1); the longitude is undefined at the pole anyway.
-		upX, upY := 0.0, 1.0
-		if !b.TidallyLocked {
-			n := render.BodyRotationAxisWorld(b)
-			nDotCam := n.X*camDir.X + n.Y*camDir.Y + n.Z*camDir.Z
-			nPerp := render.Vec3{
-				X: n.X - nDotCam*camDir.X,
-				Y: n.Y - nDotCam*camDir.Y,
-				Z: n.Z - nDotCam*camDir.Z,
-			}
-			mag := math.Sqrt(nPerp.X*nPerp.X + nPerp.Y*nPerp.Y + nPerp.Z*nPerp.Z)
-			if mag > 1e-6 {
-				inv := 1.0 / mag
-				bx := v.canvas.Basis().X
-				by := v.canvas.Basis().Y
-				upX = (nPerp.X*bx.X + nPerp.Y*bx.Y + nPerp.Z*bx.Z) * inv
-				upY = (nPerp.X*by.X + nPerp.Y*by.Y + nPerp.Z*by.Z) * inv
-				// Re-normalise inside the canvas plane (basis vectors
-				// are orthonormal so |(upX, upY)| should already be 1
-				// to FP precision, but guard against rounding).
-				m2 := math.Sqrt(upX*upX + upY*upY)
-				if m2 > 1e-9 {
-					upX /= m2
-					upY /= m2
-				} else {
-					upX, upY = 0, 1
-				}
-			}
-		}
+		light := v.bodyLight(w, &sys, b, pos)
 		// #363 review fix: skip the disk fill (and any raster-cache
 		// allocation) entirely when the disk's screen-space bounding
 		// box doesn't intersect the canvas. At the default view most
@@ -1076,7 +1116,20 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		// row by row, so the surface stays under the craft and the LZ
 		// circles at any zoom.
 		if groundPx := b.RadiusMeters() * scale; groundPx > float64(canvasReach) {
-			v.canvas.FillGroundTagged(pos, groundPx, bodyTag)
+			// Solid looks (ADR 0075): the lit surface under each pixel, from
+			// the same shader as the disc; dots keeps the flat fill.
+			var gtex render.BodyTexture
+			if v.canvas.Look() != widgets.LookDots && v.canvas.DiskIntersectsCanvas(pos, int(groundPx)) {
+				gtex = render.DiskShader(b, int(groundPx), subLat, subLon, upX, upY, light, true) // the ground is always true size
+			}
+			if gtex != nil {
+				gr := int(groundPx)
+				v.canvas.FillGroundTexturedTagged(pos, groundPx, bodyTag, func(dx, dy int) lipgloss.Color {
+					return gtex(dx, dy, gr)
+				})
+			} else {
+				v.canvas.FillGroundTagged(pos, groundPx, bodyTag)
+			}
 		} else if v.canvas.DiskIntersectsCanvas(pos, r) {
 			if tex := render.DiskShader(b, r, subLat, subLon, upX, upY, light, trueSizeDisk); tex != nil {
 				pxR := r
@@ -1088,6 +1141,9 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 				}, bodyTag)
 				if pxR >= render.BodyTextureMinRadius && v.linkedNowWanted(w, b.ID) {
 					v.drawLinkedNow(w, b, pos, pxR, subLat, subLon, upX, upY)
+				}
+				if pxR >= render.BodyTextureMinRadius && v.lapTintWanted(w, b.ID) {
+					v.drawLapTint(w, b, pos, pxR, subLat, subLon, upX, upY)
 				}
 			} else {
 				v.canvas.FillColoredDiskTagged(pos, r, bodyTag)
@@ -1156,16 +1212,8 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 				}
 			}
 		}
-		// v0.8.4: atmospheric haze ring at (cutoff + scale-height)
-		// outside the body, floored to bodyPx + AtmosphereMinHaloPx
-		// so the halo always reads as a thin ring just outside the
-		// disk regardless of zoom.
-		if render.AtmosphereVisible(b, r) {
-			outerPx := render.AtmosphereOuterPx(b, scale, r)
-			if outerPx > r && outerPx < canvasReach {
-				v.canvas.RingColoredOutlineTagged(pos, outerPx, widgets.CellTag{Color: render.AtmosphereHazeColor(b), Backdrop: true})
-			}
-		}
+		// The air is the haze on the disk's edge (render.limbTint), in every
+		// look; there is no ring outside the body (#1077).
 		// Body-identity glyph overlay (v0.5.12). Skip the system
 		// primary — it already has the ring+dot draw style and a
 		// glyph would clash. Other bodies get ☉ / ◉ / ● / ○ based on
@@ -1258,7 +1306,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 			orbitVisible := el.A > 0 && !math.IsNaN(el.A) && !math.IsInf(el.A, 0) && el.Apoapsis()*scale >= minOrbitPixels
 			if orbitVisible {
 				gPrimaryPos := w.BodyPosition(gp)
-				gPxR := mapBodyPixelRadius(gp, false, scale, canvasReach)
+				gPxR := mapOcclusionPixelRadius(gp, false, scale, canvasReach)
 				// Real class (ADR 0041 §2): a ghost's orbit is solid dim
 				// like any other real craft's, promoted to TARGET green —
 				// same pattern, not a denser one — when targeted.
@@ -1324,7 +1372,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		// already been drawn (line ~115), the gap reads as natural
 		// occlusion. Apo / peri markers + the craft chevron use the
 		// same check.
-		primaryPxR := mapBodyPixelRadius(c.Primary, false, scale, canvasReach)
+		primaryPxR := mapOcclusionPixelRadius(c.Primary, false, scale, canvasReach)
 		// Inspect (ADR 0041 §3): your own vessel is in the cycle — "which
 		// of these is me" is a real question on a crowded map — but it is
 		// not targetable, since a vessel cannot be its own Target.
@@ -1332,14 +1380,21 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		if orbitVisible {
 			// Real class, bright (ADR 0041 §2): the active vessel's live
 			// orbit — solid, contiguous ink.
-			v.canvas.DrawEllipseClassCachedTagged(activeRef.OwnerKey(), el, primaryPos, 360, widgets.ClassReal, primaryPos, primaryPxR,
-				widgets.CellTag{Color: v.inspectLineColor(activeRef, render.ColorCurrentOrbit), Owner: activeRef.OwnerKey()})
+			// A path that meets the ground ends there in ⊗ (ADR 0078
+			// decision 3): the below-ground rest of the ellipse is not drawn.
+			ea0, ea1, fallAt, falls := v.ownPathWindow(w, c, el, primaryPos)
+			v.canvas.DrawEllipseArcClassCachedTagged(activeRef.OwnerKey(), el, ea0, ea1, primaryPos, 360, widgets.ClassReal, primaryPos, primaryPxR,
+				widgets.CellTag{Color: v.inspectLineColor(activeRef, render.ColorCurrentOrbit), Owner: activeRef.OwnerKey(), OwnLine: true})
 			peri := primaryPos.Add(orbital.PositionAtTrueAnomaly(el, 0))
 			apo := primaryPos.Add(orbital.PositionAtTrueAnomaly(el, math.Pi))
+			if falls {
+				v.noteImpact(w, c.Primary.ID, fallAt, render.MarkerNominal)
+			}
 			// Unified single-glyph markers (ADR 0020): ▼ periapsis / ▲
 			// apoapsis in their type colours, replacing the chunky FillDisk
-			// blobs. Occlusion behind the primary still hides them.
-			if !v.canvas.IsBehindBody(peri, primaryPos, primaryPxR) {
+			// blobs. Occlusion behind the primary still hides them; a
+			// periapsis under the ground is not on the drawn path.
+			if !v.canvas.IsBehindBody(peri, primaryPos, primaryPxR) && el.Periapsis() >= c.Primary.RadiusMeters() {
 				v.drawMarkerClear(peri, render.MarkerPeriapsis, render.MarkerNominal, "", widgets.CellTag{})
 			}
 			if !v.canvas.IsBehindBody(apo, primaryPos, primaryPxR) {
@@ -1368,7 +1423,9 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		// SetCellOverlay covers a 2x4 sub-pixel cell, so a 5-px
 		// offset crosses the boundary regardless of velocity
 		// direction.
-		if c.ActiveBurn != nil || (c.ManualBurn != nil && c.EngineMode != spacecraft.EngineRCS && c.EffectiveThrottle() > 0) {
+		// A turned hull draws its own flame.
+		_, ownHull := turnedHullAt(c, scale, 1)
+		if !ownHull && (c.ActiveBurn != nil || (c.ManualBurn != nil && c.EngineMode != spacecraft.EngineRCS && c.EffectiveThrottle() > 0)) {
 			vMag := c.State.V.Norm()
 			if vMag > 0 && scale > 0 {
 				vHat := c.State.V.Scale(1 / vMag)
@@ -1429,7 +1486,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 				continue
 			}
 			otherPrimaryPos := w.BodyPosition(other.Primary)
-			otherPxR := mapBodyPixelRadius(other.Primary, false, scale, canvasReach)
+			otherPxR := mapOcclusionPixelRadius(other.Primary, false, scale, canvasReach)
 			otherInertial := otherPrimaryPos.Add(other.State.R)
 			if v.surfaceVesselHidden(w, i, other) {
 				continue
@@ -1468,7 +1525,11 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 				// like the active vessel's — the TARGET promotion above is
 				// a color change, not a denser pattern.
 				v.canvas.DrawEllipseClassCachedTagged(otherRef.OwnerKey(), otherEl, otherPrimaryPos, 180, widgets.ClassReal, otherPrimaryPos, otherPxR,
-					widgets.CellTag{Color: otherColor, Owner: otherRef.OwnerKey()})
+					// A dim orbit goes under yours where they meet; the target's
+					// green gives way only on the pixels yours holds, and an
+					// inspected white line still draws over it.
+					widgets.CellTag{Color: otherColor, Owner: otherRef.OwnerKey(), Under: otherColor == render.ColorDim,
+						Yield: otherColor == render.ColorTarget})
 				if isTarget {
 					// Target's Ap/Pe (ADR 0020 / #346): the targeted
 					// craft's own apsides, dimmed via MarkerCounterfactual
@@ -1486,7 +1547,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 					}
 				}
 			}
-			if !v.canvas.IsBehindBody(otherInertial, otherPrimaryPos, otherPxR) {
+			if !v.canvas.IsBehindBody(otherInertial, otherPrimaryPos, otherPxR) && !v.drawTurnedHull(w, other, otherInertial, otherRef) {
 				v.canvas.PlotColoredTagged(otherInertial, widgets.CellTag{Color: otherColor, Owner: otherRef.OwnerKey()})
 				if other.Glyph != "" {
 					if g := []rune(other.Glyph); len(g) > 0 {
@@ -1505,12 +1566,11 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		// its glyph landed in the same cell and the active vessel vanished
 		// under the dropped stage. The colored dot underneath also carries
 		// the click-on-vessel hit-test tag, so the active craft owns it too.
-		if !v.canvas.IsBehindBody(craftInertial, primaryPos, primaryPxR) {
-			activeColor := render.ColorCraftMarker
-			if c.Color != "" {
-				activeColor = lipgloss.Color(c.Color)
+		if !v.canvas.IsBehindBody(craftInertial, primaryPos, primaryPxR) && !v.drawTurnedHull(w, c, craftInertial, activeRef) {
+			activeColor := v.blinkVesselColor()
+			if v.isInspected(activeRef) {
+				activeColor = render.ColorInspect
 			}
-			activeColor = v.inspectLineColor(activeRef, activeColor)
 			v.canvas.FillColoredDiskTagged(craftInertial, 1,
 				widgets.CellTag{Color: activeColor, IsVessel: true, Owner: activeRef.OwnerKey()})
 			if g := []rune(c.Glyph); len(g) > 0 {
@@ -1518,6 +1578,18 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 				// instead of flipping to the body's color when the marker
 				// overlaps a body disk (e.g. low orbit over Earth).
 				v.canvas.SetCellOverlayColored(craftInertial, g[0], activeColor)
+			}
+			// Arms around the arrow, blinking with it, so your vessel stands
+			// out at any zoom (Jason, 2026-12-14: a ring was too big). An arm
+			// never covers a mark already in its cell.
+			if px, py, ok := v.canvas.Project(craftInertial); ok {
+				across, above, below := crossArmMasks(px, py)
+				for _, arm := range []struct {
+					dCol, dRow int
+					mask       uint8
+				}{{-1, 0, across}, {1, 0, across}, {0, -1, above}, {0, 1, below}} {
+					v.canvas.SetCellOverlayOffsetColored(craftInertial, arm.dCol, arm.dRow, crossArmGlyph(v.canvas.Look(), arm.mask), activeColor, true)
+				}
 			}
 		}
 	}
@@ -1541,6 +1613,9 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 		// active craft's primary.
 		v.drawClosestApproachMarker(w)
 		v.drawTargetPlaneNodes(w)
+		for _, m := range v.impactMarks {
+			v.drawMarkerClear(m.pos, render.MarkerImpact, m.state, "", widgets.CellTag{})
+		}
 	}
 
 	// Stamp the active projection in the canvas's bottom-left corner
@@ -1646,10 +1721,7 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 	// unless the player asked this second).
 	canvasStr = v.composeInspectChip(canvasStr, cCols, cRows)
 
-	canvasPanel := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(v.theme.Primary.GetForeground()).
-		Render(canvasStr)
+	canvasPanel := frameExact(canvasStr, cCols, v.theme.Primary.GetForeground())
 
 	// ADR 0051 decision 6: the map title always names the active vessel
 	// (retiring the VESSEL box), whatever the camera is looking at, the
@@ -1661,9 +1733,6 @@ func (v *OrbitView) Render(w *sim.World, selectedIdx int, totalCols, totalRows i
 	craftChip := ""
 	if n := len(w.Crafts); n > 1 {
 		craftChip = fmt.Sprintf(" · VESSEL %d/%d", w.ActiveCraftIdx+1, n)
-	}
-	if c := w.ActiveCraft(); c != nil {
-		craftChip += " · " + c.Name
 	}
 	title := v.renderTitleBar(sys.Name+craftChip, w, totalCols)
 
@@ -1784,8 +1853,23 @@ func (v *OrbitView) flightTitleRow(w *sim.World, totalCols int, parts ...string)
 	// decision 6 (grilled 2026-09-06): the `[F2 declutter]` tag, beside the
 	// warp/clock readout. Can be empty.
 	declutterPlain, declutterRendered := v.declutterTagText()
+	// The active vessel's name follows the first part (system + VESSEL n/m),
+	// with `+N docked` for a composite (ADR 0074 decision 6, settled 1).
+	left, fit := titleLeft(parts...), (func(int) string)(nil)
+	if c := w.ActiveCraft(); c != nil && len(parts) > 0 {
+		head := titleLeft(parts[0]) + titleSep
+		var tail string
+		for _, p := range parts[1:] {
+			if p != "" {
+				tail += titleSep + p
+			}
+		}
+		n := spacecraft.DockedCount(c.DockedComponents) // vessels docked in flight, not a stack's own parts
+		left, fit = dockedTitleName(head, c.Name, n, tail)
+	}
 	lay := renderTitleRow(v.theme, titleSpec{
-		left:          titleLeft(parts...),
+		left:          left,
+		fit:           fit,
 		w:             w,
 		extraPlain:    declutterPlain,
 		extraRendered: declutterRendered,
@@ -1941,6 +2025,85 @@ func ringCurveIDsFor(bodyID string, numBands int) [][]string {
 	return table
 }
 
+// bodyLight is how the Sun lights body b at pos; nil for a star.
+func (v *OrbitView) bodyLight(w *sim.World, sys *bodies.System, b bodies.CelestialBody, pos orbital.Vec3) *render.SolarLight {
+	if b.BodyType == "Star" || pos == (orbital.Vec3{}) {
+		return nil
+	}
+	ssLat, ssLon := render.SubObserverPointDeg(b, w.Clock.RotationTime, render.Vec3{X: -pos.X, Y: -pos.Y, Z: -pos.Z}, render.Vec3{})
+	light := &render.SolarLight{SubSolarLatDeg: ssLat, SubSolarLonDeg: ssLon, EclipseFactor: 1.0}
+	if v.canvas.Look() != widgets.LookDots {
+		light.NightFloor, light.Detail, light.Time = render.NightFloorSolid, true, w.Clock.RotationTime
+		g := v.settings.GroundMode()
+		light.NoRelief, light.NoClouds = !g.Relief(), !g.Clouds()
+	}
+	// Phase B: a body inside its parent's umbra/penumbra (lunar-eclipse
+	// geometry) dims globally on top of the per-pixel terminator.
+	if parent := sys.ParentOf(b); parent != nil && parent.ID != b.ID {
+		var sunR float64
+		for i := range sys.Bodies {
+			if sys.Bodies[i].BodyType == "Star" {
+				sunR = sys.Bodies[i].RadiusMeters()
+				break
+			}
+		}
+		pPos := w.BodyPosition(*parent)
+		light.EclipseFactor = render.EclipseFactor(
+			render.Vec3{X: pos.X, Y: pos.Y, Z: pos.Z},
+			render.Vec3{X: pPos.X, Y: pPos.Y, Z: pPos.Z},
+			b.RadiusMeters(), parent.RadiusMeters(), sunR)
+	}
+	return light
+}
+
+// bodyFace is the face a body's disk shows: the sub-observer point and the
+// screen-up of body-north, both read off the view's camera direction. A
+// tidally locked body is drawn like any other (ADR 0079), from the model's own
+// lon 0 (the derived epoch offset faces the parent, #1142), the same one the
+// marks and landed vessels use, so texture and ground agree by construction.
+func (v *OrbitView) bodyFace(w *sim.World, sys *bodies.System, b bodies.CelestialBody, pos orbital.Vec3) (subLat, subLon, upX, upY float64) {
+	camDir := v.cameraDirForView(w.ViewMode)
+	// Looking exactly down the spin axis (the Moon in Top: no tilt), longitude
+	// and screen-up are both undefined. Lean the camera 0.1 deg away from the
+	// screen-up side so the axis projects to screen-up and the meridians agree
+	// with it, which the renderer's own pole-on fallback does not.
+	n := render.BodyRotationAxisWorld(b)
+	if d := n.X*camDir.X + n.Y*camDir.Y + n.Z*camDir.Z; 1-d*d < 1e-5 {
+		by, s := v.canvas.Basis().Y, math.Copysign(1.8e-3, d)
+		camDir = render.Vec3{X: camDir.X - s*by.X, Y: camDir.Y - s*by.Y, Z: camDir.Z - s*by.Z}
+	}
+	subLat, subLon = render.SubObserverPointDeg(b, w.Clock.RotationTime, camDir, render.Vec3{})
+	// Pole-on (n parallel to camDir) collapses to (0, 1): longitude is undefined there.
+	upX, upY = 0.0, 1.0
+	{
+		nDotCam := n.X*camDir.X + n.Y*camDir.Y + n.Z*camDir.Z
+		nPerp := render.Vec3{
+			X: n.X - nDotCam*camDir.X,
+			Y: n.Y - nDotCam*camDir.Y,
+			Z: n.Z - nDotCam*camDir.Z,
+		}
+		mag := math.Sqrt(nPerp.X*nPerp.X + nPerp.Y*nPerp.Y + nPerp.Z*nPerp.Z)
+		if mag > 1e-6 {
+			inv := 1.0 / mag
+			bx := v.canvas.Basis().X
+			by := v.canvas.Basis().Y
+			upX = (nPerp.X*bx.X + nPerp.Y*bx.Y + nPerp.Z*bx.Z) * inv
+			upY = (nPerp.X*by.X + nPerp.Y*by.Y + nPerp.Z*by.Z) * inv
+			// Re-normalise inside the canvas plane (basis vectors
+			// are orthonormal so |(upX, upY)| should already be 1
+			// to FP precision, but guard against rounding).
+			m2 := math.Sqrt(upX*upX + upY*upY)
+			if m2 > 1e-9 {
+				upX /= m2
+				upY /= m2
+			} else {
+				upX, upY = 0, 1
+			}
+		}
+	}
+	return subLat, subLon, upX, upY
+}
+
 // cameraDirForView maps a sim.ViewMode to the world-frame body-to-
 // camera direction the texture pipeline uses to compute the
 // sub-observer point. For the cardinal views the direction is a
@@ -1960,7 +2123,9 @@ func (v *OrbitView) cameraDirForView(view sim.ViewMode) render.Vec3 {
 		return render.CameraDirRight
 	case sim.ViewLeft:
 		return render.CameraDirLeft
-	case sim.ViewTilted, sim.ViewOrbitFlat:
+	case sim.ViewFollow, sim.ViewTilted, sim.ViewOrbitFlat:
+		// ViewFollow reads the same way: its basis already turns with
+		// the vessel, so the disk shows the ground under the view.
 		// Depth axis points out of screen toward the camera, which
 		// is exactly the body-to-camera direction the sub-observer
 		// math wants. For ViewOrbitFlat on a near-equatorial orbit
@@ -2049,6 +2214,10 @@ type soiDualArc struct {
 	planned        sim.SOIPass
 	plOK           bool
 	hasNodes       bool
+	// cfSegs is the counterfactual arc line (its SOI segments plus the in-SOI
+	// continuation) cut at the ground; cfHit marks that it ends there.
+	cfSegs []sim.SOISegment
+	cfHit  bool
 }
 
 // soiPassKey fingerprints what the dual-arc SOI Pass depends on: the active
@@ -2083,6 +2252,9 @@ func (v *OrbitView) cachedSOIPass(w *sim.World) soiDualArc {
 	var arc soiDualArc
 	arc.hasNodes = len(w.ActiveCraft().Nodes) > 0
 	arc.counterfactual, arc.cfOK = w.CounterfactualSOIPass()
+	if arc.cfOK {
+		arc.cfSegs, arc.cfHit = w.ClipSegmentsAtGround(append(append([]sim.SOISegment{}, arc.counterfactual.ArcSegments...), arc.counterfactual.OnwardSegments...))
+	}
 	if arc.hasNodes {
 		arc.planned, arc.plOK = w.PlannedSOIPass()
 	}
@@ -2154,6 +2326,9 @@ type predictLegDraw struct {
 	// apoapsisM > 0 ⇒ apply the minOrbitPixels zoom-skip at plot time;
 	// ≤ 0 (hyperbolic / a≤0 / non-finite) ⇒ always draw.
 	apoapsisM float64
+	// hit: the leg's last segment ends on the ground (World.ClipSegmentsAtGround),
+	// and plotPredictedLegs closes it with ⊗ (ADR 0078 decision 3).
+	hit bool
 }
 
 const (
@@ -2314,16 +2489,80 @@ func (v *OrbitView) computePredictedRender(w *sim.World) predictRenderData {
 		// Sample budget is adaptive (v0.10.3): ~96 points per orbital
 		// period the leg's horizon spans, so a long inter-node horizon at
 		// high warp no longer smears the dashed orbit.
+		// Densify foreign-SOI segments analytically so a sharp planted-leg
+		// perilune reads as a smooth curve, not equal-time facets (ADR 0023
+		// D); home/parent segments pass through unchanged. A leg that meets
+		// the ground stops there.
+		segs, hit := w.ClipSegmentsAtGround(w.DensifyForeignArcs(w.PredictedSegmentsFrom(leg.State, leg.Primary, leg.StartClock, leg.HorizonSecs, leg.Samples)))
 		data.legs = append(data.legs, predictLegDraw{
-			// Densify foreign-SOI segments analytically so a sharp planted-leg
-			// perilune reads as a smooth curve, not equal-time facets (ADR 0023
-			// D); home/parent segments pass through unchanged.
-			segs:      w.DensifyForeignArcs(w.PredictedSegmentsFrom(leg.State, leg.Primary, leg.StartClock, leg.HorizonSecs, leg.Samples)),
+			segs:      segs,
 			color:     render.ManeuverSegmentColor(leg.NodeIndex),
 			apoapsisM: apo,
+			hit:       hit,
 		})
 	}
 	return data
+}
+
+type impactMark struct {
+	pos   orbital.Vec3
+	state render.MarkerState
+}
+
+// noteImpact queues a ⊗ at pos, a point on the surface of body bodyID, unless
+// it is on the far side of the body's drawn disk (it would paint over the near
+// face).
+func (v *OrbitView) noteImpact(w *sim.World, bodyID string, pos orbital.Vec3, state render.MarkerState) {
+	if v.groundMarkerVisible(w, bodyID, pos) {
+		v.impactMarks = append(v.impactMarks, impactMark{pos, state})
+	}
+}
+
+// groundMarkerVisible is false when pos, a point on the surface of body
+// bodyID, is on the far side of its drawn disk: a ⊗ there would paint over
+// the near face. An unknown body is visible.
+func (v *OrbitView) groundMarkerVisible(w *sim.World, bodyID string, pos orbital.Vec3) bool {
+	for _, b := range w.System().Bodies {
+		if b.ID == bodyID {
+			reach := v.canvas.Cols()*2 + v.canvas.Rows()*4
+			// A point on the rim edge-on to the camera (an equatorial path seen
+			// from above) has depth 0 up to rounding, whose sign differs by
+			// arch (FMA): lift it half a pixel toward the camera, as the arc
+			// drawer's behind-threshold does, so only a point truly behind hides.
+			if sc := v.canvas.Scale(); sc > 0 {
+				pos = pos.Add(viewBasis(w).DepthAxis().Scale(0.5 / sc))
+			}
+			return !v.canvas.IsBehindBody(pos, w.BodyPosition(b), mapOcclusionPixelRadius(b, false, v.canvas.Scale(), reach))
+		}
+	}
+	return true
+}
+
+// ownPathWindow is the eccentric-anomaly window of the active vessel's own
+// ellipse that is drawn, and where its path meets the ground. A periapsis
+// under the surface ends the path at the ellipse's ground crossing; on a body
+// with air the drag-included forecast (World.ActiveImpactPoint) wins when
+// the orbit reaches the atmosphere, so the line stops where the mark is.
+// The whole 0..2π with falls == false when the path never meets the ground.
+func (v *OrbitView) ownPathWindow(w *sim.World, c *spacecraft.Spacecraft, el orbital.Elements, primaryPos orbital.Vec3) (ea0, ea1 float64, fallAt orbital.Vec3, falls bool) {
+	groundR := c.Primary.RadiusMeters()
+	span := orbital.EllipseGroundSpan(el, groundR)
+	ea0, ea1 = span.From, span.To
+	if span.Clipped {
+		fallAt, falls = primaryPos.Add(orbital.PositionAtTrueAnomaly(el, orbital.TrueAnomaly(span.To, el.E))), true
+	}
+	if atm := c.Primary.Atmosphere; atm != nil && el.Periapsis() < groundR+atm.CutoffAltitude {
+		if p, ok := w.ActiveImpactPoint(); ok {
+			end := orbital.EccentricAnomalyAt(el, p)
+			if span.Clipped {
+				ea1 = math.Max(span.From, math.Min(span.To, end))
+			} else {
+				ea0, ea1 = end-2*math.Pi, end
+			}
+			fallAt, falls = primaryPos.Add(p), true
+		}
+	}
+	return ea0, ea1, fallAt, falls
 }
 
 // frozenArcLine is one captured SOI-pass arc line: the segments, the
@@ -2425,7 +2664,7 @@ func (v *OrbitView) plotPredictedLegs(w *sim.World, legs []predictLegDraw) {
 		if leg.apoapsisM > 0 && leg.apoapsisM*scale < minOrbitPixels {
 			continue
 		}
-		for _, seg := range leg.segs {
+		for si, seg := range leg.segs {
 			// Every segment — home and foreign alike — inks as one
 			// phase-continuous DASHED polyline (Planned class, ADR 0041
 			// §2): a plan's before-it-fires consequence. The home transfer
@@ -2438,7 +2677,11 @@ func (v *OrbitView) plotPredictedLegs(w *sim.World, legs []predictLegDraw) {
 			// by making the leg unreadable when zoomed in. Fill stays
 			// within a segment, so an SOI transition is still never
 			// bridged.
-			v.canvas.PlotPolylineClass(w.PlannedSegmentDrawPoints(seg), leg.color, widgets.ClassPlanned)
+			pts := w.PlannedSegmentDrawPoints(seg)
+			v.canvas.PlotPolylineClass(pts, leg.color, widgets.ClassPlanned)
+			if leg.hit && si == len(leg.segs)-1 && len(pts) > 0 {
+				v.noteImpact(w, seg.PrimaryID, pts[len(pts)-1], render.MarkerNominal)
+			}
 		}
 	}
 }
@@ -2526,8 +2769,8 @@ func (v *OrbitView) drawSOIRing(w *sim.World, b bodies.CelestialBody) {
 
 // drawSOIPass renders the live trajectory's upcoming SOI Pass (ADR 0019):
 // the foreign-SOI arc as a single bright solid leg, plus a Perilune ⊕
-// marker at closest approach — or an Impact glyph (red+bright, the marker
-// system's alarm state) when perilune dips below the surface. Always-on and
+// marker at closest approach — or, when perilune dips below the surface,
+// the arc ends at the ground in an Impact ⊗ (ADR 0078 decision 3). Always-on and
 // independent of the Target slot; the apoapsis-reach guard inside the
 // cached predictor keeps a stable orbit that reaches no SOI free.
 func (v *OrbitView) drawSOIPass(w *sim.World) {
@@ -2596,18 +2839,23 @@ func (v *OrbitView) drawSOIPass(w *sim.World) {
 		// segments draw at their inertial samples. Captured as one frozen line
 		// so a burn replays the same geometry steady.
 		line := frozenArcLine{
-			segs:   append(append([]sim.SOISegment{}, arc.counterfactual.ArcSegments...), arc.counterfactual.OnwardSegments...),
+			segs:   arc.cfSegs,
 			anchor: homeID,
 			color:  arcColor,
 		}
 		v.plotArcLine(w, line)
 		v.burnFrozenArcs = append(v.burnFrozenArcs, line)
-		if arc.counterfactual.HasPerilunePt {
-			st := markerState
-			if arc.counterfactual.Impact {
-				st = render.MarkerAlarm // sub-surface perilune → Impact (red+bright even when counterfactual)
+		// A pass that meets the ground ends there in ⊗ (ADR 0078 decision 3),
+		// dim like the rest of the no-burn path; no ⊕ under the ground. At the
+		// craft's own primary the own path's ⊗ is that mark already.
+		if arc.cfHit && len(arc.cfSegs) > 0 && arc.counterfactual.Body.ID != w.ActiveCraft().Primary.ID {
+			last := arc.cfSegs[len(arc.cfSegs)-1]
+			if pts := w.SegmentDrawPoints(last, homeID); len(pts) > 0 {
+				v.noteImpact(w, last.PrimaryID, pts[len(pts)-1], markerState)
 			}
-			v.drawMarkerClear(w.PerilunePosition(arc.counterfactual), render.MarkerPerilune, st, "", widgets.CellTag{})
+		}
+		if arc.counterfactual.HasPerilunePt && !arc.counterfactual.Impact {
+			v.drawMarkerClear(w.PerilunePosition(arc.counterfactual), render.MarkerPerilune, markerState, "", widgets.CellTag{})
 		}
 		// SOI Entry / Exit glyphs at the arc's ring crossings (ADR 0021 C),
 		// in the same brightness=state vocabulary as the Perilune: dim when
@@ -2628,12 +2876,8 @@ func (v *OrbitView) drawSOIPass(w *sim.World) {
 	// 0019 D) — plus its own SOI Entry / Exit ring crossings. Drawn after
 	// the counterfactual so the bright planned glyph wins a shared cell.
 	if arc.plOK {
-		if arc.planned.HasPerilunePt {
-			st := render.MarkerNominal
-			if arc.planned.Impact {
-				st = render.MarkerAlarm
-			}
-			v.drawMarkerClear(w.PerilunePosition(arc.planned), render.MarkerPerilune, st, "", widgets.CellTag{})
+		if arc.planned.HasPerilunePt && !arc.planned.Impact {
+			v.drawMarkerClear(w.PerilunePosition(arc.planned), render.MarkerPerilune, render.MarkerNominal, "", widgets.CellTag{})
 		}
 		if arc.planned.HasEntry {
 			v.drawMarkerClear(w.EntryPosition(arc.planned), render.MarkerSOIEntry, render.MarkerNominal, "", widgets.CellTag{})
@@ -2666,8 +2910,9 @@ func (v *OrbitView) composeNavballOverlay(w *sim.World, canvasStr string, cCols,
 		return canvasStr
 	}
 	subLat, subLon := v.stickyNavballSubObserver(rawLat, rawLon)
-	disk := navballPanelDisk(g, w, subLat, subLon, canvasLook(v.settings))
-	panel, boxes := v.buildNavballPanel(g, disk, w.NavMode, w.InstantSAS, w.RCSActive(), v.navballNoseLine(w))
+	disk := v.cachedNavballPanelDisk(g, w, subLat, subLon, canvasLook(v.settings), v.blinkSecondHalf())
+	_, hdg, hdgOK := w.NavballNoseReading()
+	panel, boxes := v.buildNavballPanel(g, disk, w.NavMode, w.InstantSAS, w.RCSActive(), v.navballNoseLine(w), hdg, hdgOK)
 	atCol := cCols - g.panelW
 	atRow := cRows - g.panelH - 1
 	lines := strings.Split(canvasStr, "\n")
@@ -2771,7 +3016,7 @@ func isSubOrbitalClimb(c *spacecraft.Spacecraft) bool {
 	if r := c.State.R; r.Norm() > 0 {
 		vUp = c.State.V.Dot(r.Unit())
 	}
-	if vUp < 0 {
+	if vUp < 0 || c.Altitude() >= sim.AscentAltitudeBoundM(c) { // far from the pad is no ascent (#1067)
 		return false
 	}
 	mu := c.Primary.GravitationalParameter()
@@ -2784,7 +3029,7 @@ func isSubOrbitalClimb(c *spacecraft.Spacecraft) bool {
 }
 
 // viewBasis returns the canvas projection basis for the world's
-// current ViewMode. Six cases — ViewTilted (v0.10.6+ default;
+// current ViewMode. Seven cases — ViewFollow (ADR 0079 default), ViewTilted (v0.10.6+;
 // perifocal tilt with TiltedWorldBasis fallback), four cardinals
 // (Top XY-drop, Right YZ, Bottom XY mirrored, Left YZ mirrored),
 // and orbit-flat (perifocal x̂/ŷ for a clean ellipse regardless
@@ -2797,6 +3042,8 @@ func isSubOrbitalClimb(c *spacecraft.Spacecraft) bool {
 // to disambiguate "the active orbit" (state-of-game.md §2 backlog).
 func viewBasis(w *sim.World) widgets.Basis {
 	switch w.ViewMode {
+	case sim.ViewFollow:
+		return followBasis(w)
 	case sim.ViewTilted:
 		thetaRad := w.ViewTilt.Theta * math.Pi / 180
 		phiRad := w.ViewTilt.Phi * math.Pi / 180
@@ -2839,6 +3086,65 @@ func viewBasis(w *sim.World) widgets.Basis {
 	}
 	return widgets.DefaultBasis() // ViewTop or any future mode
 }
+
+// followBasis is ViewFollow's projection (ADR 0079, decision 2 as amended):
+// the camera looks straight down at the ground, so the depth axis is r-hat,
+// the aim point's direction from the primary's centre (World.FollowAnchor:
+// held still while the vessel crosses beneath it, re-aimed over the vessel
+// when it nears the edge).
+// In orbit, screen-right is the way the orbit runs under the aim point and
+// screen-up its north side (ADR 0079 amendment 5), so the orbit lies at the same
+// angle wherever you are on it; for an equatorial prograde orbit that is east
+// right, north up. Landed (or with no trustworthy orbit plane) screen-right is
+// local east (n x r-hat, n the primary's spin axis), screen-up north, so it
+// reads like a map. Near a pole east is undefined (sin of the
+// colatitude below followDegenerateRel), so screen-right is the travel direction
+// along the local horizontal instead; Top's axes if that is degenerate too or there is no
+// vessel. The player's yaw (World.FollowYaw, the { } keys) turns it about the
+// depth axis.
+func followBasis(w *sim.World) widgets.Basis {
+	up, ok := w.FollowAnchor()
+	if !ok {
+		return widgets.DefaultBasis()
+	}
+	c := w.ActiveCraft()
+	// Lift the camera FollowLiftDeg off the orbit plane toward the orbit's
+	// north side, so the ring reads as a curve and not an edge-on line, and
+	// lay the orbit left to right (h x up is the way it runs under the aim
+	// point), so it sits at the same angle wherever you are on it. A landed
+	// vessel has no ring to show and keeps looking straight down at the map;
+	// a near-radial velocity has no trustworthy orbit plane.
+	var x orbital.Vec3
+	if h := c.State.R.Cross(c.State.V); !c.Landed && h.Norm() > followDegenerateRel*c.State.R.Norm()*c.State.V.Norm() {
+		if hp := h.Sub(up.Scale(h.Dot(up))); hp.Norm() > followDegenerateRel*h.Norm() {
+			t := w.FollowLiftDeg() * math.Pi / 180
+			up = up.Scale(math.Cos(t)).Add(hp.Unit().Scale(math.Sin(t)))
+			x = h.Cross(up)
+		}
+	}
+	if x.Norm() == 0 {
+		n := render.BodyRotationAxisWorld(c.Primary)
+		x = orbital.Vec3{X: n.X, Y: n.Y, Z: n.Z}.Cross(up)
+	}
+	if x.Norm() < followDegenerateRel {
+		v := c.State.V
+		x = v.Sub(up.Scale(v.Dot(up)))
+		if v.Norm() == 0 || x.Norm() < followDegenerateRel*v.Norm() || x.Norm() < 1e-6 {
+			return widgets.DefaultBasis()
+		}
+	}
+	x = x.Unit()
+	y := up.Cross(x)
+	if phi := w.FollowYaw * math.Pi / 180; phi != 0 {
+		cs, sn := math.Cos(phi), math.Sin(phi)
+		x, y = x.Scale(cs).Sub(y.Scale(sn)), y.Scale(cs).Add(x.Scale(sn))
+	}
+	return widgets.Basis{X: x, Y: y}
+}
+
+// followDegenerateRel is how small the relative size of a cross product may
+// get before the follow view stops trusting its direction (about 0.06 degrees).
+const followDegenerateRel = 1e-3
 
 // activeCraftElements returns the active craft's heliocentric-or-
 // primary-centric Keplerian elements when they're meaningful for
@@ -2889,6 +3195,17 @@ func mapBodyPixelRadius(b bodies.CelestialBody, isPrimary bool, scale float64, m
 		r = minBodyDrawnRadius
 	}
 	return r
+}
+
+// mapOcclusionPixelRadius is the radius that hides things behind a body. Past
+// the disk's cap the ground is filled at its true radius (the groundPx branch
+// in the body loop), so the cut must use that too: capped, it cut nothing
+// zoomed in and the far half of an orbit drew across the planet.
+func mapOcclusionPixelRadius(b bodies.CelestialBody, isPrimary bool, scale float64, canvasReach int) int {
+	if groundPx := b.RadiusMeters() * scale; groundPx > float64(canvasReach) {
+		return int(math.Round(groundPx))
+	}
+	return mapBodyPixelRadius(b, isPrimary, scale, canvasReach)
 }
 
 // minBodyDrawnRadius is the smallest disk any body draws on the map, in
