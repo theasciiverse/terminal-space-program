@@ -11,7 +11,7 @@ changes below. The game itself is unchanged.
   name.** Upstream's runs goreleaser and publishes to upstream's own Homebrew
   tap, Scoop bucket and Cloudsmith repository; it must not run here. Ours
   builds av archives for Linux (static), macOS (x86-64 and ARM64) and Windows
-  (x86-64; upstream builds no Windows ARM64 either), plus SHA256SUMS, and
+  (x86-64 and ARM64; upstream builds Windows x86-64 only), plus SHA256SUMS, and
   .deb, .rpm, .apk and Arch packages. The binary reports upstream's version
   (`0.76.0`), as upstream's own builds do, so the multiplayer server's
   release readout compares like with like.
